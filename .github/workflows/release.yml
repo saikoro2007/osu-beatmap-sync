@@ -1,0 +1,61 @@
+name: Build & Release
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Build
+        run: dotnet build OsuBeatmapSync.sln -c Release
+
+      - name: Run Unit Tests
+        run: dotnet run --project tests/OsuBeatmapSync.Tests/OsuBeatmapSync.Tests.csproj -c Release
+
+      - name: Publish Single-File Windows x64 Executable
+        run: |
+          dotnet publish src/OsuBeatmapSync/OsuBeatmapSync.csproj `
+            -c Release `
+            -r win-x64 `
+            --self-contained true `
+            -p:PublishSingleFile=true `
+            -p:IncludeNativeLibrariesForSelfExtract=true `
+            -p:DebugType=none `
+            -o publish/win-x64
+
+      - name: Package Release Archive
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/osu-beatmap-sync-win-x64 | Out-Null
+          Copy-Item publish/win-x64/OsuBeatmapSync.exe dist/osu-beatmap-sync-win-x64/
+          Copy-Item README.md, README.ja.md, LICENSE, config.example.json dist/osu-beatmap-sync-win-x64/
+          Compress-Archive -Path dist/osu-beatmap-sync-win-x64/* -DestinationPath dist/osu-beatmap-sync-win-x64.zip -Force
+
+      - name: Upload Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: osu-beatmap-sync-win-x64
+          path: dist/osu-beatmap-sync-win-x64.zip
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/osu-beatmap-sync-win-x64.zip
+          generate_release_notes: true

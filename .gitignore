@@ -1,0 +1,29 @@
+# Build outputs
+bin/
+obj/
+publish/
+*.exe
+*.dll
+*.pdb
+
+# User configuration and secrets
+config.json
+.env
+
+# Runtime data, caches, downloads, backups, and logs
+data/
+downloads/
+backups/
+logs/
+*.bak
+*.osz
+*.part
+
+# IDE / OS files
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+.DS_Store
+Thumbs.db

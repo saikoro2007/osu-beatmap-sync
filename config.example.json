@@ -1,0 +1,20 @@
+{
+  "osuDirectory": "C:\\Users\\YourName\\AppData\\Local\\osu!",
+  "songsDirectory": "",
+  "osuDbPath": "",
+  "clientId": "",
+  "clientSecret": "",
+  "modes": [
+    "osu"
+  ],
+  "statuses": [
+    "ranked",
+    "approved",
+    "loved"
+  ],
+  "noVideo": true,
+  "maxConcurrency": 3,
+  "backupRetentionCount": 5,
+  "updateDiskTimestamps": true,
+  "removeExistingFolderOnRepair": false
+}
