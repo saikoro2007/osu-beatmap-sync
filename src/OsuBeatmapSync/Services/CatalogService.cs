@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json;
 using OsuBeatmapSync.Models;
+using OsuBeatmapSync.Utils;
 
 namespace OsuBeatmapSync.Services;
 
@@ -70,9 +71,11 @@ public static class CatalogService
             if (File.Exists(statePath)) File.Delete(statePath);
         }
 
-        Console.WriteLine("[1/2] Requesting OAuth2 token from osu! API v2...");
+        Console.WriteLine(Loc.T(
+            "[1/2] Requesting OAuth2 token from osu! API v2...",
+            "[1/2] osu! API v2 の認証トークンを取得しています..."));
         await api.EnsureAccessTokenAsync(false, ct);
-        Console.WriteLine("      Authenticated successfully.");
+        Console.WriteLine(Loc.T("      Authenticated successfully.", "      認証に成功しました。"));
 
         var seenIds = new HashSet<int>();
         if (File.Exists(targetWritePath))
@@ -84,7 +87,9 @@ public static class CatalogService
                 if (entry is not null && entry.Id > 0) seenIds.Add(entry.Id);
             }
 
-            Console.WriteLine($"      Loaded {seenIds.Count:N0} existing sets from catalog.");
+            Console.WriteLine(Loc.T(
+                $"      Loaded {seenIds.Count:N0} existing sets from catalog.",
+                $"      既存のカタログから {seenIds.Count:N0} セットを読み込みました。"));
         }
 
         string? cursorString = null;
@@ -99,7 +104,9 @@ public static class CatalogService
                 {
                     cursorString = st.CursorString;
                     pageCount = st.PageCount;
-                    Console.WriteLine($"      Resuming full catalog fetch from page {pageCount} (date: {st.LastRankedDate})...");
+                    Console.WriteLine(Loc.T(
+                        $"      Resuming full catalog fetch from page {pageCount} (date: {st.LastRankedDate})...",
+                        $"      全カタログ取得をページ {pageCount} から再開します (日時: {st.LastRankedDate})..."));
                 }
             }
             catch
@@ -108,7 +115,9 @@ public static class CatalogService
             }
         }
 
-        Console.WriteLine("[2/2] Fetching full Ranked/Approved/Loved catalog (all modes, resumable on Ctrl+C)...");
+        Console.WriteLine(Loc.T(
+            "[2/2] Fetching full Ranked/Approved/Loved catalog (all modes, resumable on Ctrl+C)...",
+            "[2/2] 全 Ranked/Approved/Loved カタログを取得中（全モード対象・Ctrl+C で中断再開可能）..."));
         int newlySaved = 0;
         int rawScanned = 0;
 
@@ -190,7 +199,9 @@ public static class CatalogService
             File.Move(rebuildPath, catalogPath, overwrite: true);
         }
 
-        Console.WriteLine($"      Full catalog fetch completed! Total sets in catalog: {seenIds.Count:N0} (newly saved: {newlySaved:N0})");
+        Console.WriteLine(Loc.T(
+            $"      Full catalog fetch completed! Total sets in catalog: {seenIds.Count:N0} (newly saved: {newlySaved:N0})",
+            $"      全カタログ取得が完了しました！ 合計: {seenIds.Count:N0} セット (新規追加: {newlySaved:N0})"));
         return newlySaved;
     }
 
@@ -202,7 +213,9 @@ public static class CatalogService
         var catalogPath = GetCatalogPath(dataDir);
         var statePath = GetStatePath(dataDir);
 
-        Console.WriteLine("[1/2] Requesting OAuth2 token from osu! API v2...");
+        Console.WriteLine(Loc.T(
+            "[1/2] Requesting OAuth2 token from osu! API v2...",
+            "[1/2] osu! API v2 の認証トークンを取得しています..."));
         await api.EnsureAccessTokenAsync(false, ct);
 
         var existingById = new Dictionary<int, BeatmapSetEntry>();
@@ -219,9 +232,12 @@ public static class CatalogService
             if (dt > maxExistingDate) maxExistingDate = dt;
         }
 
-        Console.WriteLine(
-            $"      Loaded {existingById.Count:N0} catalog sets (latest ranked_date: {maxExistingDate:yyyy-MM-ddTHH:mm:ssZ})");
-        Console.WriteLine("[2/2] Checking osu! API v2 for newly Ranked/Approved/Loved beatmapsets...");
+        Console.WriteLine(Loc.T(
+            $"      Loaded {existingById.Count:N0} catalog sets (latest ranked_date: {maxExistingDate:yyyy-MM-ddTHH:mm:ssZ})",
+            $"      既存カタログ {existingById.Count:N0} セットを読み込みました (最新 Ranked 日時: {maxExistingDate:yyyy-MM-ddTHH:mm:ssZ})"));
+        Console.WriteLine(Loc.T(
+            "[2/2] Checking osu! API v2 for newly Ranked/Approved/Loved beatmapsets...",
+            "[2/2] 新着の Ranked/Approved/Loved 譜面を osu! API v2 から確認中..."));
 
         string? cursorString = null;
         int newlyAdded = 0;
@@ -296,7 +312,9 @@ public static class CatalogService
             UpdatedAtUtc = DateTime.UtcNow.ToString("O")
         });
 
-        Console.WriteLine($"      Incremental update complete. Newly added sets: {newlyAdded:N0} (total catalog: {existingById.Count:N0})");
+        Console.WriteLine(Loc.T(
+            $"      Incremental update complete. Newly added sets: {newlyAdded:N0} (total catalog: {existingById.Count:N0})",
+            $"      差分更新が完了しました。新規追加: {newlyAdded:N0} セット (カタログ合計: {existingById.Count:N0})"));
         return newlyAdded;
     }
 

@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Text.Json;
 using OsuBeatmapSync.Models;
+using OsuBeatmapSync.Utils;
 
 namespace OsuBeatmapSync.Services;
 
@@ -59,9 +60,9 @@ public sealed class OsuApiClient : IDisposable
 
             if (!resp.IsSuccessStatusCode)
             {
-                throw new InvalidOperationException(
-                    $"Failed to obtain osu! API v2 OAuth2 token (HTTP {(int)resp.StatusCode}). " +
-                    $"Please verify your Client ID and Client Secret in config.json.");
+                throw new InvalidOperationException(Loc.T(
+                    $"Failed to obtain osu! API v2 OAuth2 token (HTTP {(int)resp.StatusCode}). Please verify your Client ID and Client Secret in config.json.",
+                    $"osu! API v2 の OAuth2 トークン取得に失敗しました (HTTP {(int)resp.StatusCode})。config.json の Client ID / Client Secret を確認してください。"));
             }
 
             using var doc = JsonDocument.Parse(body);

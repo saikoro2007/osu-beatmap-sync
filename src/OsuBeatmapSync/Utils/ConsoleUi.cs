@@ -63,7 +63,7 @@ public static class ConsoleUi
             return defaultYes;
         }
 
-        return input is "y" or "yes";
+        return input is "y" or "yes" or "はい";
     }
 
     public static void PauseIfInteractive(bool isInteractive)
@@ -74,7 +74,7 @@ public static class ConsoleUi
         }
 
         Console.WriteLine();
-        Console.Write("Press Enter to continue...");
+        Console.Write(Loc.T("Press Enter to continue...", "Enterキーを押して続行..."));
         Console.ReadLine();
     }
 }

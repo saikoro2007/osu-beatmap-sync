@@ -110,7 +110,9 @@ public sealed class MirrorDownloader : IDisposable
 
         if (existingBySetId.Count > 0)
         {
-            Console.WriteLine($"      Found {existingBySetId.Count:N0} valid .osz files already cached in downloads/.");
+            Console.WriteLine(Loc.T(
+                $"      Found {existingBySetId.Count:N0} valid .osz files already cached in downloads/.",
+                $"      downloads/ 内に既存の有効な .osz ファイルが {existingBySetId.Count:N0} 件見つかりました（再利用します）。"));
         }
 
         var detailLogPath = Path.Combine(logsDir, "download.log");
@@ -123,7 +125,9 @@ public sealed class MirrorDownloader : IDisposable
         var swClock = Stopwatch.StartNew();
 
         int workerCount = Math.Clamp(maxConcurrency, 1, 4);
-        Console.WriteLine($"      Starting {workerCount} parallel download worker(s) (noVideo={(noVideo ? "on" : "off")})...");
+        Console.WriteLine(Loc.T(
+            $"      Starting {workerCount} parallel download worker(s) (noVideo={(noVideo ? "on" : "off")})...",
+            $"      {workerCount} 並列でダウンロードを開始します (動画なし={(noVideo ? "オン" : "オフ")})..."));
 
         var tasks = new Task[workerCount];
         for (int w = 0; w < workerCount; w++)
@@ -220,7 +224,9 @@ public sealed class MirrorDownloader : IDisposable
 
         await Task.WhenAll(tasks);
 
-        Console.WriteLine($"      Download pass complete: {successCount:N0} / {totalCount:N0} succeeded, {failCount:N0} failed.");
+        Console.WriteLine(Loc.T(
+            $"      Download pass complete: {successCount:N0} / {totalCount:N0} succeeded, {failCount:N0} failed.",
+            $"      ダウンロード完了: {successCount:N0} / {totalCount:N0} 件成功, {failCount:N0} 件失敗。"));
         return (successCount, failCount);
     }
 

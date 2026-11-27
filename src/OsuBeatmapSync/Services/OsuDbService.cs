@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Text.RegularExpressions;
 using OsuBeatmapSync.Models;
+using OsuBeatmapSync.Utils;
 
 namespace OsuBeatmapSync.Services;
 
@@ -317,12 +318,16 @@ public static partial class OsuDbService
     {
         if (IsOsuRunning())
         {
-            throw new InvalidOperationException("osu! is currently running. Please close osu! before restoring osu!.db.");
+            throw new InvalidOperationException(Loc.T(
+                "osu! is currently running. Please close osu! before restoring osu!.db.",
+                "osu! が起動中です。osu!.db を復元する前に osu! を終了してください。"));
         }
 
         if (!File.Exists(backupPath))
         {
-            throw new FileNotFoundException($"Backup file not found: {backupPath}");
+            throw new FileNotFoundException(Loc.T(
+                $"Backup file not found: {backupPath}",
+                $"バックアップファイルが見つかりません: {backupPath}"));
         }
 
         // Validate backup readability & integrity before overwriting live osu!.db
@@ -331,7 +336,9 @@ public static partial class OsuDbService
         if (File.Exists(dbPath))
         {
             var safetyBak = CreateBackup(dbPath, backupsDir, retentionCount + 1);
-            Console.WriteLine($"Saved current osu!.db as safety backup: {Path.GetFileName(safetyBak)}");
+            Console.WriteLine(Loc.T(
+                $"Saved current osu!.db as safety backup: {Path.GetFileName(safetyBak)}",
+                $"現在の osu!.db を安全バックアップとして保存しました: {Path.GetFileName(safetyBak)}"));
         }
 
         File.Copy(backupPath, dbPath, overwrite: true);
@@ -348,17 +355,24 @@ public static partial class OsuDbService
     {
         if (!dryRun && IsOsuRunning())
         {
-            throw new InvalidOperationException(
-                "osu! is currently running! osu! overwrites osu!.db on exit, so please close osu! before aligning.");
+            throw new InvalidOperationException(Loc.T(
+                "osu! is currently running! osu! overwrites osu!.db on exit, so please close osu! before aligning.",
+                "osu! が起動中です！osu! 終了時に osu!.db が上書きされてしまうため、先に osu! を終了してから実行してください。"));
         }
 
-        Console.WriteLine("[1/4] Preparing target Ranked timestamps from catalog...");
+        Console.WriteLine(Loc.T(
+            "[1/4] Preparing target Ranked timestamps from catalog...",
+            "[1/4] カタログから Ranked 日時順のタイムスタンプを計算しています..."));
         var targetTicksBySetId = CatalogService.ComputeTargetTimestampsTicks(sortedCatalog);
         var (catalogSetIds, diffIdToSetId, md5ToSetId) = BuildLookupMaps(sortedCatalog);
 
-        Console.WriteLine("[2/4] Scanning and verifying osu!.db integrity...");
+        Console.WriteLine(Loc.T(
+            "[2/4] Scanning and verifying osu!.db integrity...",
+            "[2/4] osu!.db をスキャンし整合性を検証しています..."));
         var scan = ScanOsuDb(dbPath, diffIdToSetId, md5ToSetId, catalogSetIds);
-        Console.WriteLine($"      osu!.db version: {scan.Version}, beatmaps: {scan.Records.Count:N0} (integrity verified OK)");
+        Console.WriteLine(Loc.T(
+            $"      osu!.db version: {scan.Version}, beatmaps: {scan.Records.Count:N0} (integrity verified OK)",
+            $"      osu!.db バージョン: {scan.Version}, 登録譜面数: {scan.Records.Count:N0} (整合性チェック OK)"));
 
         var toPatch = new List<DbBeatmapRecord>();
         foreach (var r in scan.Records)
@@ -372,26 +386,38 @@ public static partial class OsuDbService
             }
         }
 
-        Console.WriteLine($"      Target beatmaps needing timestamp alignment: {toPatch.Count:N0}");
+        Console.WriteLine(Loc.T(
+            $"      Target beatmaps needing timestamp alignment: {toPatch.Count:N0}",
+            $"      タイムスタンプの更新が必要な譜面数: {toPatch.Count:N0}"));
 
         if (toPatch.Count == 0)
         {
-            Console.WriteLine("      All target beatmaps in osu!.db are already aligned in exact Ranked order!");
+            Console.WriteLine(Loc.T(
+                "      All target beatmaps in osu!.db are already aligned in exact Ranked order!",
+                "      対象譜面はすでにすべて正確な Ranked 日時順に整列されています！"));
             return 0;
         }
 
         if (dryRun)
         {
-            Console.WriteLine($"      [Dry Run] Would update {toPatch.Count:N0} beatmap timestamps in osu!.db. No files were modified.");
+            Console.WriteLine(Loc.T(
+                $"      [Dry Run] Would update {toPatch.Count:N0} beatmap timestamps in osu!.db. No files were modified.",
+                $"      [Dry Run] osu!.db 内の {toPatch.Count:N0} 件を更新予定です（ファイルは変更していません）。"));
             return toPatch.Count;
         }
 
-        Console.WriteLine("[3/4] Creating automatic backup of osu!.db...");
+        Console.WriteLine(Loc.T(
+            "[3/4] Creating automatic backup of osu!.db...",
+            "[3/4] osu!.db の自動バックアップを作成しています..."));
         var backupPath = CreateBackup(dbPath, backupsDir, backupRetentionCount);
-        Console.WriteLine($"      Backup created: {backupPath}");
+        Console.WriteLine(Loc.T(
+            $"      Backup created: {backupPath}",
+            $"      バックアップ保存先: {backupPath}"));
 
         long originalLen = new FileInfo(dbPath).Length;
-        Console.WriteLine($"[4/4] Patching {toPatch.Count:N0} timestamps in-place in osu!.db...");
+        Console.WriteLine(Loc.T(
+            $"[4/4] Patching {toPatch.Count:N0} timestamps in-place in osu!.db...",
+            $"[4/4] osu!.db 内の {toPatch.Count:N0} 件のタイムスタンプを更新しています..."));
         using (var fs = new FileStream(dbPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None, 65536))
         using (var bw = new BinaryWriter(fs))
         {
@@ -411,7 +437,9 @@ public static partial class OsuDbService
             throw new IOException($"Unexpected osu!.db file size change after patching ({originalLen} -> {afterLen} bytes).");
         }
 
-        Console.WriteLine($"      Successfully updated osu!.db in-place (size verified: {afterLen:N0} bytes).");
+        Console.WriteLine(Loc.T(
+            $"      Successfully updated osu!.db in-place (size verified: {afterLen:N0} bytes).",
+            $"      osu!.db の更新が完了しました (ファイルサイズ検証 OK: {afterLen:N0} バイト)。"));
 
         if (updateDiskTimestamps && Directory.Exists(songsDir))
         {
@@ -454,7 +482,9 @@ public static partial class OsuDbService
         Dictionary<int, long> targetTicksBySetId,
         string songsDir)
     {
-        Console.WriteLine("      Synchronizing .osu file and folder timestamps on disk...");
+        Console.WriteLine(Loc.T(
+            "      Synchronizing .osu file and folder timestamps on disk...",
+            "      ディスク上の .osu ファイルおよびフォルダの日時を同期しています..."));
         int filesUpdated = 0;
         int processed = 0;
         int total = updatedRecords.Count;
@@ -511,6 +541,8 @@ public static partial class OsuDbService
             }
         });
 
-        Console.WriteLine($"      Updated {filesUpdated:N0} .osu files and {foldersUpdated:N0} folders on disk.");
+        Console.WriteLine(Loc.T(
+            $"      Updated {filesUpdated:N0} .osu files and {foldersUpdated:N0} folders on disk.",
+            $"      ディスク上の {filesUpdated:N0} 個の .osu ファイルと {foldersUpdated:N0} 個のフォルダ日時を更新しました。"));
     }
 }

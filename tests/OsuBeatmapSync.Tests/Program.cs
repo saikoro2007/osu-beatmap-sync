@@ -28,6 +28,7 @@ internal static class Program
         RunTest("MirrorDownloader respects noVideo setting", TestMirrorUrls);
         RunTest("OsuPathDetector prefers larger active osu!.db over stale empty DB", TestOsuPathRanking);
         RunTest("Sync batch choice parser handles cancel, all, limits, and invalid inputs", TestSyncBatchChoiceParser);
+        RunTest("Localization switches cleanly between English and Japanese", TestLocalization);
 
         Console.WriteLine($"\nTest Summary: {_passed} passed, {_failed} failed.");
         return _failed == 0 ? 0 : 1;
@@ -425,6 +426,23 @@ internal static class Program
             "Numeric limit should be respected.");
         Assert(OsuBeatmapSync.Program.ParseSyncBatchChoice("invalid_text", 1000, defaultToCancel: true) is null,
             "Invalid text must return null so caller re-prompts instead of downloading.");
+    }
+
+    private static void TestLocalization()
+    {
+        Loc.ApplyLanguage("en");
+        Assert(!Loc.IsJapanese && Loc.T("Hello", "こんにちは") == "Hello", "English mode should return English text.");
+
+        Loc.ApplyLanguage("ja");
+        Assert(Loc.IsJapanese && Loc.T("Hello", "こんにちは") == "こんにちは", "Japanese mode should return Japanese text.");
+
+        var (lang1, rest1) = OsuBeatmapSync.Program.ExtractLangOption(new[] { "--lang", "ja", "align", "--dry-run" });
+        Assert(lang1 == "ja" && rest1.SequenceEqual(new[] { "align", "--dry-run" }), "--lang ja should be extracted cleanly.");
+
+        var (lang2, rest2) = OsuBeatmapSync.Program.ExtractLangOption(new[] { "sync", "--lang=en", "--limit", "10" });
+        Assert(lang2 == "en" && rest2.SequenceEqual(new[] { "sync", "--limit", "10" }), "--lang=en should be extracted cleanly.");
+
+        Loc.ApplyLanguage("en");
     }
 
     private static string CreateTempDir()

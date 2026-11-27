@@ -317,8 +317,9 @@ public static class OszVerifierService
         }
 
         int stagedTotal = alreadyValid + patchedCount + mirrorFixedCount;
-        Console.WriteLine(
-            $"      Verification summary: Staged={stagedTotal:N0} (Verified={alreadyValid:N0}, Patched={patchedCount:N0}, MirrorFixed={mirrorFixedCount:N0}), Failed={failedCount:N0}");
+        Console.WriteLine(Loc.T(
+            $"      Verification summary: Staged={stagedTotal:N0} (Verified={alreadyValid:N0}, Patched={patchedCount:N0}, MirrorFixed={mirrorFixedCount:N0}), Failed={failedCount:N0}",
+            $"      検証結果: Songs配置={stagedTotal:N0} (正常={alreadyValid:N0}, 公式パッチ修復={patchedCount:N0}, 別ミラー修復={mirrorFixedCount:N0}), 失敗={failedCount:N0}"));
         return (stagedTotal, patchedCount, mirrorFixedCount, failedCount);
     }
 }

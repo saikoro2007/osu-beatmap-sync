@@ -10,7 +10,7 @@ A standalone CLI tool for **osu!stable** that:
 
 ## Features
 
-- **Single Executable, Zero External Dependencies**: Just double-click `OsuBeatmapSync.exe` for an interactive menu, or use CLI subcommands for scripting.
+- **Single Executable, Zero External Dependencies**: Just double-click `OsuBeatmapSync.exe` for an interactive menu (auto-detects English / Japanese UI from your OS), or use CLI subcommands for scripting.
 - **Automatic osu! Path Detection**: Automatically detects your `osu!stable` folder (including custom `BeatmapDirectory` configured in `osu!.<user>.cfg`).
 - **Configurable Modes & Statuses**: Choose any combination of `osu`, `taiko`, `fruits` (catch), `mania`, and whether to include `loved` beatmaps.
 - **Official MD5 Verification & Auto-Repair**: Checks every downloaded `.osz` against official osu! API v2 difficulty checksums. If a mirror serves an outdated beatmap, it automatically patches `.osu` files from `osu.ppy.sh` or tries fallback mirrors.
@@ -80,6 +80,7 @@ OsuBeatmapSync restore             Restore osu!.db from an automatic backup
 ```
 
 **Options**:
+- `--lang <auto|en|ja>`: Override display language (default: auto-detect from OS)
 - `--dry-run` (`align`): Preview how many entries would be updated without modifying `osu!.db`
 - `--no-disk-sync` (`align`): Update `osu!.db` only without changing `.osu`/folder disk timestamps
 - `--limit N` (`sync`): Download at most `N` missing beatmapsets in one batch
@@ -95,6 +96,7 @@ See [`config.example.json`](config.example.json):
 
 | Key | Default | Description |
 | :--- | :--- | :--- |
+| `language` | `"auto"` | UI language: `"auto"` (OS language), `"en"`, or `"ja"` |
 | `osuDirectory` | Auto-detected | Path to your `osu!stable` folder (containing `osu!.db`) |
 | `songsDirectory` | Auto-detected | Optional custom `Songs` directory override |
 | `osuDbPath` | Auto-detected | Optional custom `osu!.db` path override |

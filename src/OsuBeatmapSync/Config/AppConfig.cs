@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using OsuBeatmapSync.Utils;
 
 namespace OsuBeatmapSync.Config;
 
@@ -13,6 +14,9 @@ public sealed class AppConfig
         ReadCommentHandling = JsonCommentHandling.Skip,
         AllowTrailingCommas = true
     };
+
+    [JsonPropertyName("language")]
+    public string Language { get; set; } = "auto";
 
     [JsonPropertyName("osuDirectory")]
     public string OsuDirectory { get; set; } = "";
@@ -95,6 +99,7 @@ public sealed class AppConfig
 
     public void Normalize()
     {
+        Language = Loc.NormalizeLanguageSetting(Language);
         OsuDirectory = (OsuDirectory ?? "").Trim();
         SongsDirectory = (SongsDirectory ?? "").Trim();
         OsuDbPath = (OsuDbPath ?? "").Trim();
@@ -231,13 +236,19 @@ public sealed class AppConfig
 
         if (string.IsNullOrWhiteSpace(dbPath) || !File.Exists(dbPath))
         {
-            errorMessage = $"osu!.db was not found at: {(string.IsNullOrWhiteSpace(dbPath) ? "(not configured)" : dbPath)}";
+            var disp = string.IsNullOrWhiteSpace(dbPath) ? Loc.T("(not configured)", "(未設定)") : dbPath;
+            errorMessage = Loc.T(
+                $"osu!.db was not found at: {disp}",
+                $"osu!.db が見つかりませんでした: {disp}");
             return false;
         }
 
         if (string.IsNullOrWhiteSpace(songsDir) || !Directory.Exists(songsDir))
         {
-            errorMessage = $"Songs directory was not found at: {(string.IsNullOrWhiteSpace(songsDir) ? "(not configured)" : songsDir)}";
+            var disp = string.IsNullOrWhiteSpace(songsDir) ? Loc.T("(not configured)", "(未設定)") : songsDir;
+            errorMessage = Loc.T(
+                $"Songs directory was not found at: {disp}",
+                $"Songs フォルダが見つかりませんでした: {disp}");
             return false;
         }
 
