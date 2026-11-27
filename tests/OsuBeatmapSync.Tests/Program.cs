@@ -26,6 +26,8 @@ internal static class Program
         RunTest("LibraryAnalyzer resolves sets via SetId, DiffId, MD5, and folder prefix", TestLibraryAnalyzerResolution);
         RunTest("OszVerifierService verifies valid and mismatched .osz archives", TestOszVerification);
         RunTest("MirrorDownloader respects noVideo setting", TestMirrorUrls);
+        RunTest("OsuPathDetector prefers larger active osu!.db over stale empty DB", TestOsuPathRanking);
+        RunTest("Sync batch choice parser handles cancel, all, limits, and invalid inputs", TestSyncBatchChoiceParser);
 
         Console.WriteLine($"\nTest Summary: {_passed} passed, {_failed} failed.");
         return _failed == 0 ? 0 : 1;
@@ -381,6 +383,48 @@ internal static class Program
         var withVid = MirrorDownloader.BuildMirrorList(12345, noVideo: false, preferNerinyanFirst: false);
         Assert(withVid[0].Url == "https://catboy.best/d/12345", "Full video Mino URL mismatch.");
         Assert(withVid.All(m => !m.Url.Contains("noVideo=1")), "Full video mode should not append noVideo=1.");
+    }
+
+    private static void TestOsuPathRanking()
+    {
+        var tempDir = CreateTempDir();
+        try
+        {
+            var staleDir = Path.Combine(tempDir, "stale_osu");
+            var activeDir = Path.Combine(tempDir, "active_osu");
+            Directory.CreateDirectory(staleDir);
+            Directory.CreateDirectory(activeDir);
+
+            File.WriteAllBytes(Path.Combine(staleDir, "osu!.db"), new byte[27]);
+            File.WriteAllBytes(Path.Combine(activeDir, "osu!.db"), new byte[50000]);
+
+            var ranked = OsuPathDetector.InspectAndRankCandidates(new[] { staleDir, activeDir });
+            Assert(ranked.Count == 2, $"Expected 2 candidates, got {ranked.Count}.");
+            Assert(string.Equals(ranked[0].DirectoryPath, activeDir, StringComparison.OrdinalIgnoreCase),
+                $"Expected activeDir to rank first, got '{ranked[0].DirectoryPath}'.");
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    private static void TestSyncBatchChoiceParser()
+    {
+        Assert(OsuBeatmapSync.Program.ParseSyncBatchChoice("", 1000, defaultToCancel: true) == 0,
+            "Empty input on large batch should cancel.");
+        Assert(OsuBeatmapSync.Program.ParseSyncBatchChoice("", 25, defaultToCancel: false) == 25,
+            "Empty input on small batch should download all missing.");
+        Assert(OsuBeatmapSync.Program.ParseSyncBatchChoice("n", 1000, defaultToCancel: false) == 0,
+            "'n' must cancel download.");
+        Assert(OsuBeatmapSync.Program.ParseSyncBatchChoice("cancel", 1000, defaultToCancel: false) == 0,
+            "'cancel' must cancel download.");
+        Assert(OsuBeatmapSync.Program.ParseSyncBatchChoice("all", 1000, defaultToCancel: true) == 1000,
+            "'all' should return totalMissing.");
+        Assert(OsuBeatmapSync.Program.ParseSyncBatchChoice("100", 1000, defaultToCancel: true) == 100,
+            "Numeric limit should be respected.");
+        Assert(OsuBeatmapSync.Program.ParseSyncBatchChoice("invalid_text", 1000, defaultToCancel: true) is null,
+            "Invalid text must return null so caller re-prompts instead of downloading.");
     }
 
     private static string CreateTempDir()

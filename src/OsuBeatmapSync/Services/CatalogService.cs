@@ -166,9 +166,13 @@ public static class CatalogService
                     var totalApi = root.TryGetProperty("total", out var totEl) && totEl.ValueKind == JsonValueKind.Number
                         ? totEl.GetInt32()
                         : -1;
-                    var totalLabel = totalApi > 0 ? $"/{totalApi:N0}" : "";
+                    // osu! API v2 caps search `total` at 10,000 (Elasticsearch limit), so omit the denominator when capped
+                    var scannedInfo = (totalApi > 0 && totalApi < 10000)
+                        ? $"scanned={rawScanned:N0}/{totalApi:N0}"
+                        : $"scanned={rawScanned:N0}";
+                    var dateShort = lastRankedDate.Length >= 10 ? lastRankedDate[..10] : lastRankedDate;
                     Console.WriteLine(
-                        $"      Page {pageCount}: Saved {seenIds.Count:N0} sets (scanned={rawScanned:N0}{totalLabel}, date={lastRankedDate})");
+                        $"      Page {pageCount}: Saved {seenIds.Count:N0} sets ({scannedInfo}, date={dateShort})");
                 }
 
                 if (completed)

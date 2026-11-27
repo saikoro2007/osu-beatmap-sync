@@ -164,12 +164,22 @@ public static class Program
         while (!ct.IsCancellationRequested)
         {
             config = AppConfig.Load(configPath);
+            var dbPathInfo = config.ResolveOsuDbPath();
+            var dbSizeLabel = File.Exists(dbPathInfo)
+                ? FormatFileSize(new FileInfo(dbPathInfo).Length)
+                : "NOT FOUND";
+
             ConsoleUi.Header($"osu! Beatmap Sync & Order Aligner (v{AppVersion})");
             Console.WriteLine($"  osu! folder : {config.OsuDirectory}");
+            Console.WriteLine($"  osu!.db     : {dbPathInfo} ({dbSizeLabel})");
             Console.WriteLine($"  Songs dir   : {config.ResolveSongsDirectory()}");
             Console.WriteLine($"  Modes       : {string.Join(", ", config.Modes)}");
             Console.WriteLine($"  Statuses    : {string.Join(", ", config.Statuses)}");
             Console.WriteLine($"  No-Video    : {(config.NoVideo ? "Yes" : "No")} | Concurrency: {config.MaxConcurrency}");
+            if (File.Exists(dbPathInfo) && new FileInfo(dbPathInfo).Length < 1024)
+            {
+                ConsoleUi.Warn("  [Warning] osu!.db is unusually small (< 1 KB). Check [6] Settings if your osu! is installed elsewhere!");
+            }
             Console.WriteLine("----------------------------------------------------------");
             Console.WriteLine("  [1] Align beatmap order (Date Added -> Ranked Date)");
             Console.WriteLine("  [2] Download missing / new beatmaps");
@@ -351,8 +361,21 @@ public static class Program
             config.GetTargetModeInts(),
             config.GetTargetStatuses());
 
-        var analysis = LibraryAnalyzer.Analyze(sortedCatalog, config.ResolveOsuDbPath());
-        Console.WriteLine($"Owned: {analysis.OwnedSetsCount:N0} / {analysis.TotalCatalogSets:N0} | Missing: {analysis.MissingSets.Count:N0} | Out-of-order: {analysis.OutOfOrderCount:N0}");
+        var dbPath = config.ResolveOsuDbPath();
+        var songsDirCheck = config.ResolveSongsDirectory();
+        var analysis = LibraryAnalyzer.Analyze(sortedCatalog, dbPath);
+        Console.WriteLine($"osu!.db : {dbPath} ({analysis.TotalDbRecords:N0} diffs)");
+        Console.WriteLine($"Owned   : {analysis.OwnedSetsCount:N0} / {analysis.TotalCatalogSets:N0} | Missing: {analysis.MissingSets.Count:N0} | Out-of-order: {analysis.OutOfOrderCount:N0}");
+
+        if (analysis.OwnedSetsCount == 0 &&
+            Directory.Exists(songsDirCheck) &&
+            Directory.EnumerateDirectories(songsDirCheck).Any())
+        {
+            ConsoleUi.Warn(
+                "\n[Warning] 0 owned beatmapsets matched in osu!.db, but your Songs folder is NOT empty!\n" +
+                "          Your config.json may be pointing to an old or empty osu!.db.\n" +
+                "          Please check [6] Settings and confirm the correct osu! folder before downloading.");
+        }
 
         if (analysis.MissingSets.Count == 0)
         {
@@ -365,8 +388,8 @@ public static class Program
                     {
                         OsuDbService.AlignAllInPlace(
                             sortedCatalog,
-                            config.ResolveOsuDbPath(),
-                            config.ResolveSongsDirectory(),
+                            dbPath,
+                            songsDirCheck,
                             backupsDir,
                             config.BackupRetentionCount,
                             config.UpdateDiskTimestamps);
@@ -382,31 +405,60 @@ public static class Program
         }
 
         var targets = analysis.MissingSets;
+        var previewCount = Math.Min(5, targets.Count);
+        Console.WriteLine($"\nMost recent {previewCount} missing beatmapset(s):");
+        foreach (var m in targets.TakeLast(previewCount).Reverse())
+        {
+            Console.WriteLine($"  [{m.Status}] Set {m.Id} ({m.RankedDate}): {m.Artist} - {m.Title}");
+        }
+
         if (limit.HasValue && limit.Value > 0 && limit.Value < targets.Count)
         {
             targets = targets.Take(limit.Value).ToList();
-            ConsoleUi.Info($"Limiting this batch to {targets.Count:N0} beatmapsets (--limit).");
+            ConsoleUi.Info($"\nLimiting this batch to {targets.Count:N0} missing beatmapset(s) (--limit).");
         }
-        else if (isInteractive && targets.Count > 50)
+        else if (isInteractive)
         {
-            ConsoleUi.Warn($"\nFound {targets.Count:N0} missing beatmapsets.");
-            Console.WriteLine("Downloading thousands of beatmaps can take significant disk space and mirror bandwidth.");
-            var input = ConsoleUi.Prompt(
-                "Enter how many sets to download now (Enter = all, 0 = cancel, or a number like 100)",
-                targets.Count.ToString());
-
-            if (int.TryParse(input, out var chosen))
+            bool defaultToCancel = targets.Count >= 500;
+            Console.WriteLine();
+            if (defaultToCancel)
             {
-                if (chosen <= 0)
+                ConsoleUi.Warn($"Found {targets.Count:N0} missing beatmapsets.");
+                Console.WriteLine("Downloading this many beatmaps will use significant disk space and mirror bandwidth.");
+                Console.WriteLine("Enter a batch limit (e.g. 100), 'all' to download all missing sets, or 0/n/Enter to cancel.");
+            }
+            else
+            {
+                ConsoleUi.Info($"Found {targets.Count:N0} missing beatmapset(s) to download.");
+            }
+
+            while (true)
+            {
+                var promptLabel = defaultToCancel
+                    ? "How many missing sets to download? (number / 'all' / 0 or Enter = cancel)"
+                    : $"How many missing sets to download? (Enter = all {targets.Count:N0} missing, 0/n = cancel, or a number)";
+                var defaultVal = defaultToCancel ? "0" : targets.Count.ToString();
+                var input = ConsoleUi.Prompt(promptLabel, defaultVal);
+
+                var parsed = ParseSyncBatchChoice(input, targets.Count, defaultToCancel);
+                if (parsed is null)
+                {
+                    ConsoleUi.Warn("Invalid input. Enter a positive number, 'all', or '0' / 'n' to cancel.");
+                    continue;
+                }
+
+                if (parsed.Value <= 0)
                 {
                     ConsoleUi.Info("Download cancelled.");
                     return;
                 }
 
-                if (chosen < targets.Count)
+                if (parsed.Value < targets.Count)
                 {
-                    targets = targets.Take(chosen).ToList();
+                    targets = targets.Take(parsed.Value).ToList();
                 }
+
+                break;
             }
         }
 
@@ -528,22 +580,50 @@ public static class Program
         Console.WriteLine("This wizard will configure your osu! folder, API credentials, and sync preferences.");
         Console.WriteLine("All settings are saved locally to config.json (never uploaded anywhere).\n");
 
-        // 1. osu! directory
-        var detectedOsu = !string.IsNullOrWhiteSpace(config.OsuDirectory)
+        // 1. osu! directory (rank all detected installations by osu!.db size so stale/empty DBs don't win)
+        var detectedInstalls = OsuPathDetector.DetectAllOsuDirectories();
+        var defaultOsu = !string.IsNullOrWhiteSpace(config.OsuDirectory)
             ? config.OsuDirectory
-            : OsuPathDetector.DetectOsuDirectory() ?? "";
+            : detectedInstalls.FirstOrDefault()?.DirectoryPath ?? "";
 
-        if (!string.IsNullOrEmpty(detectedOsu))
+        if (detectedInstalls.Count > 1)
         {
-            ConsoleUi.Success($"Auto-detected osu! folder: {detectedOsu}");
+            ConsoleUi.Info("Detected multiple osu! installations on this PC:");
+            for (int i = 0; i < detectedInstalls.Count; i++)
+            {
+                var inst = detectedInstalls[i];
+                var tag = i == 0 ? " [Recommended]" : "";
+                Console.WriteLine(
+                    $"  [{i + 1}] {inst.DirectoryPath}  (osu!.db: {FormatFileSize(inst.DbSizeBytes)}, updated {inst.DbLastWriteTimeLocal:yyyy-MM-dd}){tag}");
+            }
+
+            Console.WriteLine("You can enter a number (1-" + detectedInstalls.Count + ") or paste any folder path.");
+        }
+        else if (detectedInstalls.Count == 1)
+        {
+            var inst = detectedInstalls[0];
+            ConsoleUi.Success(
+                $"Auto-detected osu! folder: {inst.DirectoryPath} (osu!.db: {FormatFileSize(inst.DbSizeBytes)})");
         }
 
         while (true)
         {
-            var osuDir = ConsoleUi.Prompt("osu!stable installation folder (containing osu!.db)", detectedOsu);
-            osuDir = osuDir.Trim('"');
+            var rawInput = ConsoleUi.Prompt("osu!stable installation folder (containing osu!.db)", defaultOsu).Trim('"');
+            string osuDir = rawInput;
+            if (int.TryParse(rawInput, out var pickIdx) && pickIdx >= 1 && pickIdx <= detectedInstalls.Count)
+            {
+                osuDir = detectedInstalls[pickIdx - 1].DirectoryPath;
+            }
+
             if (OsuPathDetector.IsValidOsuDirectory(osuDir))
             {
+                var dbLen = new FileInfo(Path.Combine(osuDir, "osu!.db")).Length;
+                if (dbLen < 1024 && detectedInstalls.Any(d => d.DbSizeBytes >= 1024))
+                {
+                    ConsoleUi.Warn(
+                        $"Note: '{osuDir}\\osu!.db' is very small ({FormatFileSize(dbLen)}). Make sure this is your active osu! folder!");
+                }
+
                 config.OsuDirectory = osuDir;
                 break;
             }
@@ -558,6 +638,26 @@ public static class Program
               ?? Path.Combine(config.OsuDirectory, "Songs");
 
         var songsInput = ConsoleUi.Prompt("Songs folder (press Enter to use detected path)", detectedSongs).Trim('"');
+
+        // Cross-check: if the user pointed Songs to another osu! folder whose parent has a larger osu!.db, offer to switch osuDirectory too!
+        var songsParent = Path.GetDirectoryName(songsInput.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+        if (!string.IsNullOrWhiteSpace(songsParent) &&
+            !string.Equals(songsParent, config.OsuDirectory, StringComparison.OrdinalIgnoreCase) &&
+            OsuPathDetector.IsValidOsuDirectory(songsParent))
+        {
+            var currentDbLen = new FileInfo(Path.Combine(config.OsuDirectory, "osu!.db")).Length;
+            var parentDbLen = new FileInfo(Path.Combine(songsParent, "osu!.db")).Length;
+            if (parentDbLen > currentDbLen)
+            {
+                ConsoleUi.Warn(
+                    $"\nNotice: '{songsParent}' contains a larger osu!.db ({FormatFileSize(parentDbLen)}) than '{config.OsuDirectory}' ({FormatFileSize(currentDbLen)}).");
+                if (ConsoleUi.PromptYesNo($"Also switch osu! installation folder to '{songsParent}'?", defaultYes: true))
+                {
+                    config.OsuDirectory = songsParent;
+                }
+            }
+        }
+
         if (!string.Equals(songsInput, Path.Combine(config.OsuDirectory, "Songs"), StringComparison.OrdinalIgnoreCase))
         {
             config.SongsDirectory = songsInput;
@@ -631,6 +731,48 @@ public static class Program
             throw new InvalidOperationException(
                 "osu! API v2 Client ID / Client Secret are not configured. Run 'OsuBeatmapSync setup' or set OSU_CLIENT_ID / OSU_CLIENT_SECRET.");
         }
+    }
+
+    public static int? ParseSyncBatchChoice(string? rawInput, int totalMissing, bool defaultToCancel)
+    {
+        var input = (rawInput ?? "").Trim().ToLowerInvariant();
+        if (string.IsNullOrEmpty(input))
+        {
+            return defaultToCancel ? 0 : totalMissing;
+        }
+
+        if (input is "0" or "n" or "no" or "q" or "quit" or "cancel")
+        {
+            return 0;
+        }
+
+        if (input is "all" or "a" or "y" or "yes")
+        {
+            return totalMissing;
+        }
+
+        if (int.TryParse(input, out var count))
+        {
+            if (count <= 0) return 0;
+            return Math.Min(count, totalMissing);
+        }
+
+        return null;
+    }
+
+    private static string FormatFileSize(long bytes)
+    {
+        if (bytes >= 1024L * 1024L)
+        {
+            return $"{bytes / (1024.0 * 1024.0):N1} MB";
+        }
+
+        if (bytes >= 1024L)
+        {
+            return $"{bytes / 1024.0:N1} KB";
+        }
+
+        return $"{bytes} B";
     }
 
     private static int? ParseIntOption(string[] flags, string name)

@@ -4,48 +4,97 @@ using System.Text.RegularExpressions;
 
 namespace OsuBeatmapSync.Config;
 
+public sealed record DetectedOsuInstall(
+    string DirectoryPath,
+    string DbPath,
+    long DbSizeBytes,
+    DateTime DbLastWriteTimeLocal);
+
 public static class OsuPathDetector
 {
     public static string? DetectOsuDirectory()
     {
-        // 1. Try Windows Registry (osu! URL handler)
+        return DetectAllOsuDirectories().FirstOrDefault()?.DirectoryPath;
+    }
+
+    public static List<DetectedOsuInstall> DetectAllOsuDirectories()
+    {
+        var candidateDirs = new List<string>();
+
+        // 1. Windows Registry (osu! URL handler)
         if (OperatingSystem.IsWindows())
         {
             var fromRegistry = TryDetectFromWindowsRegistry();
-            if (IsValidOsuDirectory(fromRegistry))
+            if (!string.IsNullOrWhiteSpace(fromRegistry))
             {
-                return fromRegistry;
+                candidateDirs.Add(fromRegistry);
             }
         }
 
-        // 2. Check common installation locations
-        var candidates = new List<string>();
+        // 2. Common installation locations
         var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         if (!string.IsNullOrWhiteSpace(localAppData))
         {
-            candidates.Add(Path.Combine(localAppData, "osu!"));
+            candidateDirs.Add(Path.Combine(localAppData, "osu!"));
         }
 
         if (OperatingSystem.IsWindows())
         {
-            candidates.Add(@"C:\osu!");
-            candidates.Add(@"C:\Program Files (x86)\osu!");
-            candidates.Add(@"C:\Program Files\osu!");
-            candidates.Add(@"D:\osu!");
-            candidates.Add(@"D:\Program Files (x86)\osu!");
-            candidates.Add(@"D:\Program Files\osu!");
-            candidates.Add(@"E:\osu!");
+            candidateDirs.Add(@"C:\osu!");
+            candidateDirs.Add(@"C:\Program Files (x86)\osu!");
+            candidateDirs.Add(@"C:\Program Files\osu!");
+            candidateDirs.Add(@"D:\osu!");
+            candidateDirs.Add(@"D:\Program Files (x86)\osu!");
+            candidateDirs.Add(@"D:\Program Files\osu!");
+            candidateDirs.Add(@"E:\osu!");
+            candidateDirs.Add(@"E:\Program Files (x86)\osu!");
         }
 
-        foreach (var candidate in candidates)
+        return InspectAndRankCandidates(candidateDirs);
+    }
+
+    public static List<DetectedOsuInstall> InspectAndRankCandidates(IEnumerable<string> candidateDirectories)
+    {
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var found = new List<DetectedOsuInstall>();
+
+        foreach (var rawDir in candidateDirectories)
         {
-            if (IsValidOsuDirectory(candidate))
+            if (string.IsNullOrWhiteSpace(rawDir)) continue;
+
+            string fullDir;
+            try
             {
-                return candidate;
+                fullDir = Path.GetFullPath(rawDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            }
+            catch
+            {
+                continue;
+            }
+
+            if (!seen.Add(fullDir) || !IsValidOsuDirectory(fullDir))
+            {
+                continue;
+            }
+
+            try
+            {
+                var dbPath = Path.Combine(fullDir, "osu!.db");
+                var fi = new FileInfo(dbPath);
+                found.Add(new DetectedOsuInstall(fullDir, dbPath, fi.Length, fi.LastWriteTime));
+            }
+            catch
+            {
+                // Skip unreadable paths
             }
         }
 
-        return null;
+        // Prefer the active osu! installation: largest osu!.db first (avoids picking empty/stale 27-byte leftovers),
+        // then most recently updated.
+        return found
+            .OrderByDescending(c => c.DbSizeBytes)
+            .ThenByDescending(c => c.DbLastWriteTimeLocal)
+            .ToList();
     }
 
     public static bool IsValidOsuDirectory(string? dir)
