@@ -93,6 +93,17 @@ public sealed class OsuApiClient : IDisposable
         return await GetJsonWithRetryAsync(url, ct);
     }
 
+    public async Task<JsonDocument> SearchLeaderboardUpdatedPageAsync(string? cursorString, CancellationToken ct = default)
+    {
+        var url = "https://osu.ppy.sh/api/v2/beatmapsets/search?s=leaderboard&sort=updated_desc";
+        if (!string.IsNullOrEmpty(cursorString))
+        {
+            url += "&cursor_string=" + Uri.EscapeDataString(cursorString);
+        }
+
+        return await GetJsonWithRetryAsync(url, ct);
+    }
+
     public async Task<BeatmapSetEntry?> GetBeatmapSetAsync(int setId, CancellationToken ct = default)
     {
         var url = $"https://osu.ppy.sh/api/v2/beatmapsets/{setId}";
@@ -232,6 +243,7 @@ public sealed class OsuApiClient : IDisposable
             Creator = GetString(item, "creator"),
             Status = status,
             RankedDate = GetString(item, "ranked_date"),
+            LastUpdated = GetString(item, "last_updated"),
             Video = item.TryGetProperty("video", out var vidEl) && vidEl.ValueKind == JsonValueKind.True,
             Modes = modes,
             BeatmapIds = beatmapIds,

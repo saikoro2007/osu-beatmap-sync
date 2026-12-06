@@ -4,7 +4,8 @@
 
 A standalone CLI tool for **osu!stable** that:
 1. **Automatically downloads missing Ranked / Approved / Loved beatmaps** for your chosen game modes (`osu!standard`, `osu!taiko`, `osu!catch`, `osu!mania`) with official MD5 verification & automatic repair.
-2. **Aligns your in-game "Date Added" sort order to match official Ranked chronology 100%** — safely patching timestamps in `osu!.db` (with automatic backups) and optionally on disk.
+2. **Updates outdated owned Ranked / Approved / Loved beatmaps** to the latest official versions while automatically preserving locally created practice diffs, rate-changed audio (e.g. `osu! trainer`), and server-removed historical diffs.
+3. **Aligns your in-game "Date Added" sort order to match official Ranked chronology 100%** — safely patching timestamps in `osu!.db` (with automatic backups) and optionally on disk.
 
 ---
 
@@ -65,6 +66,14 @@ Double-click `OsuBeatmapSync.exe`. On first launch, the setup wizard will guide 
 2. **Launch osu! and open Song Select** so osu! extracts and imports the new `.osz` files.
 3. **Close osu!**, then run **`[1] Align beatmap order`** to place the newly imported beatmaps into exact Ranked chronological order.
 
+### Case 3: Update outdated owned beatmaps (preserving practice / local diffs)
+1. **Close osu!**.
+2. Run `OsuBeatmapSync.exe` and choose **`[3] Update outdated owned beatmaps`**.
+   - Checks osu! API v2 for both new and recently updated Ranked/Approved/Loved beatmaps, then detects owned sets whose local MD5s do not match the latest official versions.
+   - Downloads & verifies the latest `.osz` archives, automatically merges any locally created practice `.osu` diffs / custom assets from your existing folders into the updated `.osz` (plus saves safety copies of preserved `.osu` files under `backups/preserved_osu/`), and stages them into `Songs`.
+3. **Launch osu! and open Song Select** so osu! extracts and imports the updated `.osz` files.
+4. **Close osu!**, then run **`[1] Align beatmap order`** to keep exact Ranked chronological order.
+
 ---
 
 ## CLI Usage
@@ -74,18 +83,19 @@ OsuBeatmapSync                     Launch interactive menu
 OsuBeatmapSync setup               Run interactive configuration wizard
 OsuBeatmapSync align [options]     Align Date Added order in osu!.db to official Ranked dates
 OsuBeatmapSync sync [options]      Download, MD5-verify, and stage missing beatmaps into Songs
-OsuBeatmapSync analyze [options]   Show owned, missing, and out-of-order beatmapset counts
+OsuBeatmapSync update [options]    Update outdated owned beatmaps while preserving local/practice diffs
+OsuBeatmapSync analyze [options]   Show owned, missing, outdated, and out-of-order beatmapset counts
 OsuBeatmapSync update-catalog      Update local beatmap catalog from osu! API v2
 OsuBeatmapSync restore             Restore osu!.db from an automatic backup
 ```
 
 **Options**:
 - `--lang <auto|en|ja>`: Override display language (default: auto-detect from OS)
-- `--dry-run` (`align`): Preview how many entries would be updated without modifying `osu!.db`
+- `--dry-run` (`align`, `update`): Preview how many entries/sets would be processed without downloading or modifying files
 - `--no-disk-sync` (`align`): Update `osu!.db` only without changing `.osu`/folder disk timestamps
-- `--limit N` (`sync`): Download at most `N` missing beatmapsets in one batch
-- `--yes` / `-y` (`sync`): Skip confirmation prompts
-- `--skip-catalog` (`align`, `sync`, `analyze`): Use existing local `data/catalog.jsonl` without querying osu! API
+- `--limit N` (`sync`, `update`): Process at most `N` beatmapsets in one batch
+- `--yes` / `-y` (`sync`, `update`): Skip confirmation prompts
+- `--skip-catalog` (`align`, `sync`, `update`, `analyze`): Use existing local `data/catalog.jsonl` without querying osu! API
 - `--full` (`update-catalog`): Rebuild `data/catalog.jsonl` from scratch
 
 ---

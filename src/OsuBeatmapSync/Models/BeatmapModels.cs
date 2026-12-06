@@ -41,6 +41,9 @@ public sealed class BeatmapSetEntry
     [JsonPropertyName("ranked_date")]
     public string RankedDate { get; set; } = "";
 
+    [JsonPropertyName("last_updated")]
+    public string LastUpdated { get; set; } = "";
+
     [JsonPropertyName("video")]
     public bool Video { get; set; }
 
@@ -68,6 +71,21 @@ public sealed class BeatmapSetEntry
         return new DateTime(2007, 10, 1, 0, 0, 0, DateTimeKind.Utc);
     }
 
+    public DateTime GetLastUpdatedUtc()
+    {
+        if (!string.IsNullOrWhiteSpace(LastUpdated) &&
+            DateTimeOffset.TryParse(
+                LastUpdated,
+                CultureInfo.InvariantCulture,
+                DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal,
+                out var dto))
+        {
+            return dto.UtcDateTime;
+        }
+
+        return DateTime.MinValue;
+    }
+
     public bool MatchesFilter(HashSet<int> targetModes, HashSet<string> targetStatuses)
     {
         if (!targetStatuses.Contains(Status))
@@ -83,6 +101,81 @@ public sealed class BeatmapSetEntry
         }
 
         return Modes is { Count: > 0 } && Modes.Any(targetModes.Contains);
+    }
+
+    public IEnumerable<BeatmapDiffEntry> GetTargetDiffs(HashSet<int>? targetModes, HashSet<string>? targetStatuses)
+    {
+        if (Beatmaps is null)
+        {
+            yield break;
+        }
+
+        foreach (var diff in Beatmaps)
+        {
+            if (targetModes is not null && !targetModes.Contains(diff.ModeInt))
+            {
+                continue;
+            }
+
+            if (targetStatuses is not null)
+            {
+                var effectiveStatus = string.IsNullOrEmpty(diff.Status) ? Status : diff.Status;
+                if (!targetStatuses.Contains(effectiveStatus))
+                {
+                    continue;
+                }
+            }
+            else
+            {
+                if (!string.Equals(diff.Status, "ranked", StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(diff.Status, "approved", StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(diff.Status, "loved", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+            }
+
+            yield return diff;
+        }
+    }
+
+    public bool HasMetadataOrChecksumChanges(BeatmapSetEntry? previous)
+    {
+        if (previous is null)
+        {
+            return true;
+        }
+
+        if (!string.Equals(Status, previous.Status, StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(RankedDate, previous.RankedDate, StringComparison.Ordinal) ||
+            (!string.IsNullOrEmpty(LastUpdated) && !string.Equals(LastUpdated, previous.LastUpdated, StringComparison.Ordinal)))
+        {
+            return true;
+        }
+
+        if (previous.Beatmaps.Count != Beatmaps.Count)
+        {
+            return true;
+        }
+
+        var prevById = previous.Beatmaps.ToDictionary(b => b.Id);
+        foreach (var diff in Beatmaps)
+        {
+            if (!prevById.TryGetValue(diff.Id, out var prevDiff))
+            {
+                return true;
+            }
+
+            if (prevDiff.ModeInt != diff.ModeInt ||
+                !string.Equals(prevDiff.Status, diff.Status, StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(prevDiff.Checksum, diff.Checksum, StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(prevDiff.Version, diff.Version, StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     public IEnumerable<BeatmapDiffEntry> GetLeaderboardDiffs()
@@ -120,6 +213,9 @@ public sealed class FetchState
 
     [JsonPropertyName("updated_at_utc")]
     public string UpdatedAtUtc { get; set; } = "";
+
+    [JsonPropertyName("last_updated_check_utc")]
+    public string LastUpdatedCheckUtc { get; set; } = "";
 }
 
 public sealed class DbBeatmapRecord
@@ -146,6 +242,15 @@ public sealed class OsuDbScanResult
     public List<DbBeatmapRecord> Records { get; init; } = new();
 }
 
+public sealed class OutdatedBeatmapSet
+{
+    public BeatmapSetEntry Set { get; init; } = null!;
+    public int MatchedTargetDiffs { get; init; }
+    public int TotalTargetDiffs { get; init; }
+    public List<string> ExistingFolders { get; init; } = new();
+    public List<DbBeatmapRecord> FolderDbRecords { get; init; } = new();
+}
+
 public sealed class LibraryAnalysisResult
 {
     public int TotalCatalogSets { get; init; }
@@ -153,4 +258,5 @@ public sealed class LibraryAnalysisResult
     public int OwnedSetsCount { get; init; }
     public int OutOfOrderCount { get; init; }
     public List<BeatmapSetEntry> MissingSets { get; init; } = new();
+    public List<OutdatedBeatmapSet> OutdatedSets { get; init; } = new();
 }

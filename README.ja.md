@@ -2,11 +2,14 @@
 
 [English Documentation (README.md)](README.md)
 
-**osu!stable** 向けのスタンドアロン CLI ツールです。以下の2つの機能を提供します。
+**osu!stable** 向けのスタンドアロン CLI ツールです。以下の3つの機能を提供します。
 
 1. **未所持の Ranked / Approved / Loved 譜面の自動ダウンロード ＆ MD5 検証・自動修復**
    - 選択したゲームモード（`osu!standard` / `osu!taiko` / `osu!catch` / `osu!mania`）の未所持譜面を検出し、ミラーサーバーから一括ダウンロード＆公式 MD5 ハッシュ検証を行って `Songs` フォルダに配置します。
-2. **ゲーム内の「Date Added（追加日時順）」を公式の Ranked 日時順に 100% 一致させる整列**
+2. **更新がある所持譜面の一括最新化（自作・練習用差分の自動保護）**
+   - 所持済みの Ranked / Approved / Loved 譜面を公式最新 MD5 と照合し、古い譜面や新難易度追加のある譜面を一括で最新化します。
+   - 既存フォルダ内にある **自作の練習用 `.osu` 差分・レート変更音声（例: `osu! trainer`）・サーバ側で削除された旧難易度** は削除せず、自動的に新しい `.osz` へマージして保護します（念のため `backups/preserved_osu/` にもコピーを保存）。
+3. **ゲーム内の「Date Added（追加日時順）」を公式の Ranked 日時順に 100% 一致させる整列**
    - `osu!.db` のタイムスタンプを安全に書き換え（書き換え前に自動バックアップを作成）、ゲーム内の並び順を公式の Ranked 順に整列します。
 
 ---
@@ -20,7 +23,7 @@
 - **安全な `osu!.db` 書き換え**:
   - 書き換え前に `osu!.db` の末尾までのバイナリ整合性を検証し、非対応フォーマットを検知した場合は1バイトも書き換えずに停止します。
   - 書き換え前に必ず `backups/` フォルダへ自動バックアップを作成します。
-  - アプリ内メニューの `[5] Restore osu!.db from backup` からいつでも復元できます。
+  - アプリ内メニューの `[6] Restore osu!.db from backup` からいつでも復元できます。
   - Unsubmitted / Graveyard / Pending や対象外モードの譜面には一切手を加えません。
 
 ---
@@ -68,6 +71,14 @@ Ranked 日時や公式 MD5 ハッシュの取得に osu! 公式 API v2 を使用
    - `Songs` に配置された `.osz` ファイルが自動で展開・登録されます。
 3. 展開が終わったら **osu! を終了** し、再度 **`[1] Align beatmap order`** を実行すると、追加された譜面も含めて正確な Ranked 順に整列されます。
 
+### ケース 3：ダウンロード済みの譜面で更新があるものをまとめて最新にしたい時
+1. **osu! を終了します**。
+2. `OsuBeatmapSync.exe` を起動し、**`[3] Update outdated owned beatmaps`** を選択します。
+   - 公式カタログの差分更新（事後更新チェック含む）を行い、`osu!.db` と公式最新 MD5 を照合して更新が必要な譜面を検出します。
+   - 既存フォルダに自作の練習用 `.osu` や独自音声（`osu! trainer` 等）が入っている場合は自動的に新しい `.osz` にマージ保護され、`backups/preserved_osu/` にも安全コピーが保存されます。
+3. **osu! を起動して「Play（Song Select）」画面に入り**、更新版 `.osz` を展開・登録させます。
+4. 展開が終わったら **osu! を終了** し、**`[1] Align beatmap order`** を実行すると Ranked 順が維持されます。
+
 ---
 
 ## コマンドライン実行（上級者向け）
@@ -77,18 +88,19 @@ OsuBeatmapSync                     対話式メニューを起動
 OsuBeatmapSync setup               設定ウィザードを実行
 OsuBeatmapSync align [options]     osu!.db の並び順を Ranked 日時順に整列
 OsuBeatmapSync sync [options]      未所持譜面のダウンロード・MD5検証・Songs配置
-OsuBeatmapSync analyze [options]   所持数・未所持数・順序ズレ数の確認のみ実行
+OsuBeatmapSync update [options]    更新がある所持譜面を最新化（ローカル・練習用差分を自動保護）
+OsuBeatmapSync analyze [options]   所持数・未所持数・更新あり・順序ズレの確認のみ実行
 OsuBeatmapSync update-catalog      公式カタログ（data/catalog.jsonl）を更新
 OsuBeatmapSync restore             バックアップから osu!.db を復元
 ```
 
 **主なオプション**:
 - `--lang <auto|en|ja>`：表示言語を指定（既定：`auto`＝OS 言語から自動判定）
-- `--dry-run`（`align`）：`osu!.db` を変更せずに更新予定件数だけ確認
+- `--dry-run`（`align` / `update`）：ファイルを変更・ダウンロードせずに予定件数だけ確認
 - `--no-disk-sync`（`align`）：`osu!.db` のみ更新し、ディスク上の `.osu` / フォルダの日時は変更しない
-- `--limit N`（`sync`）：1回の実行でダウンロードする譜面セット数を最大 `N` 件に制限
-- `--yes` / `-y`（`sync`）：確認プロンプトをスキップ
-- `--skip-catalog`（`align` / `sync` / `analyze`）：API への問い合わせをスキップし既存の `data/catalog.jsonl` を使用
+- `--limit N`（`sync` / `update`）：1回の実行で処理する譜面セット数を最大 `N` 件に制限
+- `--yes` / `-y`（`sync` / `update`）：確認プロンプトをスキップ
+- `--skip-catalog`（`align` / `sync` / `update` / `analyze`）：API への問い合わせをスキップし既存の `data/catalog.jsonl` を使用
 - `--full`（`update-catalog`）：カタログを最初から作り直す
 
 ---

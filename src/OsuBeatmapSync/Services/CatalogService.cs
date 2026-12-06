@@ -51,7 +51,7 @@ public static class CatalogService
             return await FetchFullCatalogAsync(api, dataDir, forceFullRebuild, ct);
         }
 
-        return await FetchIncrementalAsync(api, dataDir, ct);
+        return await FetchIncrementalAsync(api, dataDir, state, ct);
     }
 
     private static async Task<int> FetchFullCatalogAsync(
@@ -161,13 +161,15 @@ public static class CatalogService
                     : null;
 
                 var completed = string.IsNullOrEmpty(cursorString);
+                var nowIso = DateTime.UtcNow.ToString("O");
                 SaveState(statePath, new FetchState
                 {
                     FullFetchCompleted = completed,
                     CursorString = cursorString ?? "",
                     PageCount = pageCount,
                     LastRankedDate = lastRankedDate,
-                    UpdatedAtUtc = DateTime.UtcNow.ToString("O")
+                    UpdatedAtUtc = nowIso,
+                    LastUpdatedCheckUtc = completed ? nowIso : ""
                 });
 
                 if (pageCount == 1 || pageCount % 25 == 0 || completed)
@@ -208,14 +210,15 @@ public static class CatalogService
     private static async Task<int> FetchIncrementalAsync(
         OsuApiClient api,
         string dataDir,
+        FetchState? previousState,
         CancellationToken ct)
     {
         var catalogPath = GetCatalogPath(dataDir);
         var statePath = GetStatePath(dataDir);
 
         Console.WriteLine(Loc.T(
-            "[1/2] Requesting OAuth2 token from osu! API v2...",
-            "[1/2] osu! API v2 の認証トークンを取得しています..."));
+            "[1/3] Requesting OAuth2 token from osu! API v2...",
+            "[1/3] osu! API v2 の認証トークンを取得しています..."));
         await api.EnsureAccessTokenAsync(false, ct);
 
         var existingById = new Dictionary<int, BeatmapSetEntry>();
@@ -236,15 +239,17 @@ public static class CatalogService
             $"      Loaded {existingById.Count:N0} catalog sets (latest ranked_date: {maxExistingDate:yyyy-MM-ddTHH:mm:ssZ})",
             $"      既存カタログ {existingById.Count:N0} セットを読み込みました (最新 Ranked 日時: {maxExistingDate:yyyy-MM-ddTHH:mm:ssZ})"));
         Console.WriteLine(Loc.T(
-            "[2/2] Checking osu! API v2 for newly Ranked/Approved/Loved beatmapsets...",
-            "[2/2] 新着の Ranked/Approved/Loved 譜面を osu! API v2 から確認中..."));
+            "[2/3] Checking osu! API v2 for newly Ranked/Approved/Loved beatmapsets...",
+            "[2/3] 新着の Ranked/Approved/Loved 譜面を osu! API v2 から確認中..."));
 
         string? cursorString = null;
         int newlyAdded = 0;
+        int updatedExisting = 0;
         DateTime cutoffDate = maxExistingDate == DateTime.MinValue ? DateTime.MinValue : maxExistingDate.AddDays(-3);
 
         using (var sw = new StreamWriter(catalogPath, append: true, new UTF8Encoding(false)))
         {
+            // Pass 1: Newly Ranked / Approved / Loved sets (sorted by ranked_desc)
             while (true)
             {
                 ct.ThrowIfCancellationRequested();
@@ -260,7 +265,7 @@ public static class CatalogService
                 }
 
                 bool reachedCutoff = false;
-                int newOnThisPage = 0;
+                int changedOnThisPage = 0;
 
                 foreach (var item in setsEl.EnumerateArray())
                 {
@@ -268,6 +273,7 @@ public static class CatalogService
                     if (entry is null) continue;
 
                     var itemDt = entry.GetRankedUtc();
+                    if (itemDt > maxExistingDate) maxExistingDate = itemDt;
                     if (cutoffDate > DateTime.MinValue && itemDt < cutoffDate)
                     {
                         reachedCutoff = true;
@@ -275,7 +281,7 @@ public static class CatalogService
 
                     if (!existingById.TryGetValue(entry.Id, out var prev) ||
                         prev.Beatmaps.Count == 0 ||
-                        !string.Equals(prev.Status, entry.Status, StringComparison.OrdinalIgnoreCase))
+                        entry.HasMetadataOrChecksumChanges(prev))
                     {
                         bool isBrandNew = prev is null;
                         existingById[entry.Id] = entry;
@@ -283,7 +289,12 @@ public static class CatalogService
                         if (isBrandNew)
                         {
                             newlyAdded++;
-                            newOnThisPage++;
+                            changedOnThisPage++;
+                        }
+                        else
+                        {
+                            updatedExisting++;
+                            changedOnThisPage++;
                         }
                     }
                 }
@@ -294,7 +305,81 @@ public static class CatalogService
                     ? curEl.GetString()
                     : null;
 
-                if ((reachedCutoff && newOnThisPage == 0) || string.IsNullOrEmpty(cursorString))
+                if ((reachedCutoff && changedOnThisPage == 0) || string.IsNullOrEmpty(cursorString))
+                {
+                    break;
+                }
+
+                await Task.Delay(200, ct);
+            }
+
+            // Pass 2: Recently updated Ranked / Approved / Loved sets (sorted by updated_desc)
+            // Captures post-rank checksum/metadata/difficulty updates on older beatmapsets.
+            Console.WriteLine(Loc.T(
+                "[3/3] Checking osu! API v2 for recently updated beatmapsets...",
+                "[3/3] 既存 Ranked/Approved/Loved 譜面の事後更新を osu! API v2 から確認中..."));
+
+            var updatedCutoff = ResolveUpdatedCutoffUtc(previousState, maxExistingDate);
+            string? updatedCursor = null;
+            int updatedPages = 0;
+            const int maxUpdatedPages = 200;
+
+            while (updatedPages < maxUpdatedPages)
+            {
+                ct.ThrowIfCancellationRequested();
+
+                using var doc = await api.SearchLeaderboardUpdatedPageAsync(updatedCursor, ct);
+                var root = doc.RootElement;
+                updatedPages++;
+
+                if (!root.TryGetProperty("beatmapsets", out var setsEl) ||
+                    setsEl.ValueKind != JsonValueKind.Array ||
+                    setsEl.GetArrayLength() == 0)
+                {
+                    break;
+                }
+
+                bool reachedUpdatedCutoff = false;
+                int changedOnThisPage = 0;
+
+                foreach (var item in setsEl.EnumerateArray())
+                {
+                    var entry = OsuApiClient.ParseBeatmapSet(item);
+                    if (entry is null) continue;
+
+                    var itemUpdatedDt = entry.GetLastUpdatedUtc();
+                    if (updatedCutoff > DateTime.MinValue && itemUpdatedDt > DateTime.MinValue && itemUpdatedDt < updatedCutoff)
+                    {
+                        reachedUpdatedCutoff = true;
+                    }
+
+                    if (!existingById.TryGetValue(entry.Id, out var prev) ||
+                        prev.Beatmaps.Count == 0 ||
+                        entry.HasMetadataOrChecksumChanges(prev))
+                    {
+                        bool isBrandNew = prev is null;
+                        existingById[entry.Id] = entry;
+                        await sw.WriteLineAsync(JsonSerializer.Serialize(entry, CompactJson));
+                        if (isBrandNew)
+                        {
+                            newlyAdded++;
+                            changedOnThisPage++;
+                        }
+                        else
+                        {
+                            updatedExisting++;
+                            changedOnThisPage++;
+                        }
+                    }
+                }
+
+                await sw.FlushAsync(ct);
+
+                updatedCursor = root.TryGetProperty("cursor_string", out var curEl) && curEl.ValueKind == JsonValueKind.String
+                    ? curEl.GetString()
+                    : null;
+
+                if ((reachedUpdatedCutoff && changedOnThisPage == 0) || string.IsNullOrEmpty(updatedCursor))
                 {
                     break;
                 }
@@ -303,19 +388,49 @@ public static class CatalogService
             }
         }
 
+        var nowIso = DateTime.UtcNow.ToString("O");
         SaveState(statePath, new FetchState
         {
             FullFetchCompleted = true,
             CursorString = "",
             PageCount = 0,
             LastRankedDate = maxExistingDate.ToString("yyyy-MM-ddTHH:mm:ssZ"),
-            UpdatedAtUtc = DateTime.UtcNow.ToString("O")
+            UpdatedAtUtc = nowIso,
+            LastUpdatedCheckUtc = nowIso
         });
 
         Console.WriteLine(Loc.T(
-            $"      Incremental update complete. Newly added sets: {newlyAdded:N0} (total catalog: {existingById.Count:N0})",
-            $"      差分更新が完了しました。新規追加: {newlyAdded:N0} セット (カタログ合計: {existingById.Count:N0})"));
-        return newlyAdded;
+            $"      Incremental update complete. Newly added: {newlyAdded:N0}, Updated existing: {updatedExisting:N0} (total catalog: {existingById.Count:N0})",
+            $"      差分更新が完了しました。新規追加: {newlyAdded:N0} セット, 既存更新: {updatedExisting:N0} セット (カタログ合計: {existingById.Count:N0})"));
+        return newlyAdded + updatedExisting;
+    }
+
+    private static DateTime ResolveUpdatedCutoffUtc(FetchState? state, DateTime maxExistingRankedDate)
+    {
+        if (state is not null)
+        {
+            if (DateTimeOffset.TryParse(
+                    state.LastUpdatedCheckUtc,
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    System.Globalization.DateTimeStyles.AdjustToUniversal | System.Globalization.DateTimeStyles.AssumeUniversal,
+                    out var lastCheck))
+            {
+                return lastCheck.UtcDateTime.AddDays(-3);
+            }
+
+            if (DateTimeOffset.TryParse(
+                    state.UpdatedAtUtc,
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    System.Globalization.DateTimeStyles.AdjustToUniversal | System.Globalization.DateTimeStyles.AssumeUniversal,
+                    out var lastUpdate))
+            {
+                return lastUpdate.UtcDateTime.AddDays(-7);
+            }
+        }
+
+        return maxExistingRankedDate == DateTime.MinValue
+            ? DateTime.UtcNow.AddDays(-14)
+            : maxExistingRankedDate.AddDays(-7);
     }
 
     public static List<BeatmapSetEntry> LoadSortedCatalog(

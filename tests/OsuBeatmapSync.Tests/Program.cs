@@ -29,6 +29,10 @@ internal static class Program
         RunTest("OsuPathDetector prefers larger active osu!.db over stale empty DB", TestOsuPathRanking);
         RunTest("Sync batch choice parser handles cancel, all, limits, and invalid inputs", TestSyncBatchChoiceParser);
         RunTest("Localization switches cleanly between English and Japanese", TestLocalization);
+        RunTest("LibraryAnalyzer detects outdated owned sets respecting target modes and statuses", TestOutdatedDetectionAndModeFilter);
+        RunTest("BeatmapUpdaterService preserves practice diffs, trainer audio, and server-removed diffs during merge", TestLocalPreservationClassificationAndMerge);
+        RunTest("BeatmapSetEntry detects post-rank checksum, diff, and last_updated changes", TestBeatmapMetadataChangeDetection);
+        RunTest("BeatmapUpdaterService rejects non-direct subdirectory paths for deletion safety", TestDirectSubdirectorySafetyGuard);
 
         Console.WriteLine($"\nTest Summary: {_passed} passed, {_failed} failed.");
         return _failed == 0 ? 0 : 1;
@@ -443,6 +447,265 @@ internal static class Program
         Assert(lang2 == "en" && rest2.SequenceEqual(new[] { "sync", "--limit", "10" }), "--lang=en should be extracted cleanly.");
 
         Loc.ApplyLanguage("en");
+    }
+
+    private static void TestOutdatedDetectionAndModeFilter()
+    {
+        var tempDir = CreateTempDir();
+        try
+        {
+            var dbPath = Path.Combine(tempDir, "osu!.db");
+            WriteSyntheticOsuDb(dbPath, 20250107, new[]
+            {
+                // Set 100: std diff matches latest MD5 (even though mania diff 1002 is missing locally)
+                new SyntheticBeatmap(100, 1001, "md5_1001_latest", 1000, "100 Artist - UpToDate", "std.osu"),
+                // Set 200: std diff 2001 is outdated, diff 2002 is latest; also has an unsubmitted practice diff in same folder
+                new SyntheticBeatmap(200, 2001, "md5_2001_OLD", 2000, "200 Artist - Outdated", "hard.osu"),
+                new SyntheticBeatmap(200, 2002, "md5_2002_latest", 2000, "200 Artist - Outdated", "insane.osu"),
+                new SyntheticBeatmap(-1, -1, "md5_practice_local", 2000, "200 Artist - Outdated", "practice.osu")
+            });
+
+            var catalog = new List<BeatmapSetEntry>
+            {
+                new()
+                {
+                    Id = 100,
+                    Status = "loved",
+                    RankedDate = "2020-01-01T00:00:00Z",
+                    Beatmaps = new List<BeatmapDiffEntry>
+                    {
+                        new() { Id = 1001, ModeInt = 0, Status = "loved", Checksum = "md5_1001_latest", Version = "Hard" },
+                        new() { Id = 1002, ModeInt = 3, Status = "loved", Checksum = "md5_1002_mania", Version = "4K" },
+                        new() { Id = 1003, ModeInt = 0, Status = "graveyard", Checksum = "md5_1003_unranked", Version = "Bonus" }
+                    }
+                },
+                new()
+                {
+                    Id = 200,
+                    Status = "ranked",
+                    RankedDate = "2021-01-01T00:00:00Z",
+                    Beatmaps = new List<BeatmapDiffEntry>
+                    {
+                        new() { Id = 2001, ModeInt = 0, Status = "ranked", Checksum = "md5_2001_LATEST", Version = "Hard" },
+                        new() { Id = 2002, ModeInt = 0, Status = "ranked", Checksum = "md5_2002_latest", Version = "Insane" }
+                    }
+                }
+            };
+
+            var osuOnly = new HashSet<int> { 0 };
+            var statuses = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "ranked", "approved", "loved" };
+            var analysis = LibraryAnalyzer.Analyze(catalog, dbPath, osuOnly, statuses);
+
+            Assert(analysis.OwnedSetsCount == 2, $"Expected 2 owned sets, got {analysis.OwnedSetsCount}.");
+            Assert(analysis.MissingSets.Count == 0, "Expected 0 missing sets.");
+            Assert(analysis.OutdatedSets.Count == 1, $"Expected exactly 1 outdated set, got {analysis.OutdatedSets.Count}.");
+
+            var outdated = analysis.OutdatedSets[0];
+            Assert(outdated.Set.Id == 200, $"Expected Set 200 to be outdated, got Set {outdated.Set.Id}.");
+            Assert(outdated.MatchedTargetDiffs == 1 && outdated.TotalTargetDiffs == 2,
+                $"Expected 1/2 matched diffs, got {outdated.MatchedTargetDiffs}/{outdated.TotalTargetDiffs}.");
+            Assert(outdated.ExistingFolders.Count == 1 && outdated.ExistingFolders[0] == "200 Artist - Outdated",
+                "Expected ExistingFolders to identify '200 Artist - Outdated'.");
+            Assert(outdated.FolderDbRecords.Count == 3,
+                $"Expected all 3 folder DB records (including local practice diff), got {outdated.FolderDbRecords.Count}.");
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    private static void TestLocalPreservationClassificationAndMerge()
+    {
+        var tempDir = CreateTempDir();
+        try
+        {
+            var oldFolder = Path.Combine(tempDir, "500 Artist - Song");
+            var backupDir = Path.Combine(tempDir, "backups", "preserved_osu", "500");
+            Directory.CreateDirectory(oldFolder);
+
+            // 1. Build latest official .osz with updated Hard (id=5001) and newly added Insane (id=5002)
+            var newHardBytes = Encoding.UTF8.GetBytes(
+                "osu file format v14\n[General]\nAudioFilename: audio.mp3\n[Metadata]\nVersion:Hard\nBeatmapID:5001\nBeatmapSetID:500\n" + new string('A', 600));
+            var newInsaneBytes = Encoding.UTF8.GetBytes(
+                "osu file format v14\n[General]\nAudioFilename: audio.mp3\n[Metadata]\nVersion:Insane\nBeatmapID:5002\nBeatmapSetID:500\n" + new string('B', 600));
+            var newHardMd5 = FileUtils.ComputeMd5Hex(newHardBytes);
+            var newInsaneMd5 = FileUtils.ComputeMd5Hex(newInsaneBytes);
+
+            var officialOszPath = Path.Combine(tempDir, "500 Artist - Song.osz");
+            using (var fs = File.Create(officialOszPath))
+            using (var za = new ZipArchive(fs, ZipArchiveMode.Create))
+            {
+                WriteZipEntry(za, "Artist - Song (Mapper) [Hard].osu", newHardBytes);
+                WriteZipEntry(za, "Artist - Song (Mapper) [Insane].osu", newInsaneBytes);
+                WriteZipEntry(za, "audio.mp3", new byte[1024]);
+                WriteZipEntry(za, "bg.jpg", new byte[512]);
+            }
+
+            var officialSet = new BeatmapSetEntry
+            {
+                Id = 500,
+                Artist = "Artist",
+                Title = "Song",
+                Status = "ranked",
+                Beatmaps = new List<BeatmapDiffEntry>
+                {
+                    new() { Id = 5001, ModeInt = 0, Status = "ranked", Checksum = newHardMd5, Version = "Hard" },
+                    new() { Id = 5002, ModeInt = 0, Status = "ranked", Checksum = newInsaneMd5, Version = "Insane" }
+                }
+            };
+
+            // 2. Populate existing local folder with a mix of old official + local practice + trainer + server-deleted diffs
+            // (a) Old official Hard diff -> should be REPLACED
+            File.WriteAllText(
+                Path.Combine(oldFolder, "Artist - Song (Mapper) [Hard].osu"),
+                "osu file format v14\n[General]\nAudioFilename: audio.mp3\n[Metadata]\nVersion:Hard\nBeatmapID:5001\nBeatmapSetID:500\nOLD_CONTENT");
+            // (b) Editor-created practice diff (BeatmapID: 0) -> should be PRESERVED
+            File.WriteAllText(
+                Path.Combine(oldFolder, "Artist - Song (Mapper) [Hard - Practice].osu"),
+                "osu file format v14\n[General]\nAudioFilename: audio.mp3\n[Metadata]\nVersion:Hard - Practice\nBeatmapID:0\nBeatmapSetID:500\n[Events]\nVideo,0,\"practice_vid.mp4\"\n");
+            // (c) Manually copied & edited practice diff keeping original BeatmapID: 5001 but changed Version -> should be PRESERVED
+            File.WriteAllText(
+                Path.Combine(oldFolder, "Artist - Song (Mapper) [Hard (cut)].osu"),
+                "osu file format v14\n[General]\nAudioFilename: audio.mp3\n[Metadata]\nVersion:Hard (cut)\nBeatmapID:5001\nBeatmapSetID:500\n");
+            // (d) osu! trainer rate-changed diff + dedicated audio_1.2x.mp3 -> BOTH should be PRESERVED
+            File.WriteAllText(
+                Path.Combine(oldFolder, "Artist - Song (Mapper) [Hard 1.2x].osu"),
+                "osu file format v14\n[General]\nAudioFilename: audio_1.2x.mp3\n[Metadata]\nVersion:Hard 1.2x\nBeatmapID:-1\nBeatmapSetID:500\n");
+            File.WriteAllBytes(Path.Combine(oldFolder, "audio_1.2x.mp3"), new byte[] { 1, 2, 3, 4, 5 });
+            // (e) Historical diff removed on server (BeatmapID: 9999 not in officialSet) -> should be PRESERVED
+            File.WriteAllText(
+                Path.Combine(oldFolder, "Artist - Song (Mapper) [Removed Diff].osu"),
+                "osu file format v14\n[General]\nAudioFilename: audio.mp3\n[Metadata]\nVersion:Removed Diff\nBeatmapID:9999\nBeatmapSetID:500\n");
+            // (f) Existing official files & videos
+            File.WriteAllBytes(Path.Combine(oldFolder, "audio.mp3"), new byte[] { 9, 9, 9 });
+            File.WriteAllBytes(Path.Combine(oldFolder, "unreferenced_video.mp4"), new byte[] { 8, 8, 8 }); // should be SKIPPED when noVideo=true
+            File.WriteAllBytes(Path.Combine(oldFolder, "practice_vid.mp4"), new byte[] { 7, 7, 7 });       // referenced by practice diff -> PRESERVED
+
+            var (officialEntries, officialMd5s) = BeatmapUpdaterService.InspectOszContents(officialOszPath);
+            var folderDbRecords = new List<DbBeatmapRecord>
+            {
+                new() { SetId = 500, DiffId = 5001, RankedStatus = 4, OsuFileName = "Artist - Song (Mapper) [Hard].osu", FolderName = "500 Artist - Song" },
+                new() { SetId = -1, DiffId = 0, RankedStatus = 1, OsuFileName = "Artist - Song (Mapper) [Hard - Practice].osu", FolderName = "500 Artist - Song" }
+            };
+
+            var plan = BeatmapUpdaterService.ClassifyExistingFolderFiles(
+                oldFolder,
+                officialSet,
+                folderDbRecords,
+                officialEntries,
+                officialMd5s,
+                noVideo: true);
+
+            Assert(plan.ReplacedOfficialOsuFiles.Count == 1 && plan.ReplacedOfficialOsuFiles[0].FileName == "Artist - Song (Mapper) [Hard].osu",
+                $"Expected only old official Hard.osu to be replaced, got {plan.ReplacedOfficialOsuFiles.Count}.");
+            Assert(plan.PreservedOsuFiles.Count == 4,
+                $"Expected 4 preserved local/historical .osu files, got {plan.PreservedOsuFiles.Count}.");
+            Assert(plan.PreservedAssetFiles.Any(a => a.RelativePath == "audio_1.2x.mp3"),
+                "Expected osu! trainer audio_1.2x.mp3 to be preserved.");
+            Assert(plan.PreservedAssetFiles.Any(a => a.RelativePath == "practice_vid.mp4"),
+                "Expected video explicitly referenced by preserved practice diff to be preserved.");
+            Assert(plan.SkippedVideoFiles.Any(v => v.RelativePath == "unreferenced_video.mp4"),
+                "Expected unreferenced video to be skipped when noVideo=true.");
+
+            var (mergedOsu, mergedAssets) = BeatmapUpdaterService.MergePreservedFilesIntoOsz(
+                officialOszPath,
+                officialSet,
+                new[] { plan },
+                backupDir);
+
+            Assert(mergedOsu == 4, $"Expected 4 merged .osu files, got {mergedOsu}.");
+            Assert(mergedAssets == 2, $"Expected 2 merged asset files, got {mergedAssets}.");
+            Assert(OszVerifierService.VerifyOszAgainstOfficial(officialOszPath, officialSet, out int m, out int t) && m == 2 && t == 2,
+                "Merged .osz must still pass official MD5 verification for all latest official diffs.");
+            Assert(Directory.Exists(backupDir) && Directory.GetFiles(backupDir, "*.osu").Length == 4,
+                "Safety backup copies of all 4 preserved .osu files must exist in backups/preserved_osu/500.");
+
+            var (finalEntries, _) = BeatmapUpdaterService.InspectOszContents(officialOszPath);
+            Assert(finalEntries.Contains("Artist - Song (Mapper) [Hard].osu"), "Latest official Hard diff must exist.");
+            Assert(finalEntries.Contains("Artist - Song (Mapper) [Insane].osu"), "Newly added server Insane diff must exist.");
+            Assert(finalEntries.Contains("Artist - Song (Mapper) [Hard - Practice].osu"), "Editor practice diff must exist in merged .osz.");
+            Assert(finalEntries.Contains("Artist - Song (Mapper) [Hard (cut)].osu"), "Copied practice diff must exist in merged .osz.");
+            Assert(finalEntries.Contains("Artist - Song (Mapper) [Hard 1.2x].osu"), "Trainer practice diff must exist in merged .osz.");
+            Assert(finalEntries.Contains("Artist - Song (Mapper) [Removed Diff].osu"), "Server-removed historical diff must exist in merged .osz.");
+            Assert(finalEntries.Contains("audio_1.2x.mp3"), "Trainer audio must exist in merged .osz.");
+            Assert(finalEntries.Contains("practice_vid.mp4"), "Practice-referenced video must exist in merged .osz.");
+            Assert(!finalEntries.Contains("unreferenced_video.mp4"), "Unreferenced video must not be merged when noVideo=true.");
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    private static void TestBeatmapMetadataChangeDetection()
+    {
+        var prev = new BeatmapSetEntry
+        {
+            Id = 1,
+            Status = "ranked",
+            RankedDate = "2020-01-01T00:00:00Z",
+            LastUpdated = "2020-01-01T00:00:00Z",
+            Beatmaps = new List<BeatmapDiffEntry>
+            {
+                new() { Id = 10, ModeInt = 0, Status = "ranked", Checksum = "aaa", Version = "Hard" }
+            }
+        };
+
+        var identical = new BeatmapSetEntry
+        {
+            Id = 1,
+            Status = "ranked",
+            RankedDate = "2020-01-01T00:00:00Z",
+            LastUpdated = "2020-01-01T00:00:00Z",
+            Beatmaps = new List<BeatmapDiffEntry>
+            {
+                new() { Id = 10, ModeInt = 0, Status = "ranked", Checksum = "AAA", Version = "Hard" }
+            }
+        };
+
+        var checksumChanged = new BeatmapSetEntry
+        {
+            Id = 1,
+            Status = "ranked",
+            RankedDate = "2020-01-01T00:00:00Z",
+            LastUpdated = "2025-05-01T00:00:00Z",
+            Beatmaps = new List<BeatmapDiffEntry>
+            {
+                new() { Id = 10, ModeInt = 0, Status = "ranked", Checksum = "bbb", Version = "Hard" }
+            }
+        };
+
+        Assert(!identical.HasMetadataOrChecksumChanges(prev), "Identical entry should not report changes.");
+        Assert(checksumChanged.HasMetadataOrChecksumChanges(prev), "Checksum/LastUpdated change must be detected.");
+    }
+
+    private static void TestDirectSubdirectorySafetyGuard()
+    {
+        var tempDir = CreateTempDir();
+        try
+        {
+            var songs = Path.Combine(tempDir, "Songs");
+            var validChild = Path.Combine(songs, "123 Artist - Title");
+            var nestedChild = Path.Combine(validChild, "sub");
+            var parentEscape = Path.Combine(songs, "..", "Other");
+
+            Assert(BeatmapUpdaterService.IsDirectSubdirectoryOf(songs, validChild), "Direct child folder must be allowed.");
+            Assert(!BeatmapUpdaterService.IsDirectSubdirectoryOf(songs, songs), "Songs root itself must be rejected.");
+            Assert(!BeatmapUpdaterService.IsDirectSubdirectoryOf(songs, nestedChild), "Nested grandchild must be rejected.");
+            Assert(!BeatmapUpdaterService.IsDirectSubdirectoryOf(songs, parentEscape), "Path traversal escape must be rejected.");
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    private static void WriteZipEntry(ZipArchive za, string name, byte[] data)
+    {
+        var entry = za.CreateEntry(name, CompressionLevel.NoCompression);
+        using var es = entry.Open();
+        es.Write(data, 0, data.Length);
     }
 
     private static string CreateTempDir()

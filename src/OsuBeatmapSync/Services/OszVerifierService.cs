@@ -161,6 +161,100 @@ public static class OszVerifierService
         }
     }
 
+    public readonly record struct SingleOszRepairResult(
+        bool Success,
+        string Method,
+        int MatchedDiffs,
+        int TotalRequiredDiffs,
+        BeatmapSetEntry EffectiveSet);
+
+    public static async Task<SingleOszRepairResult> VerifyAndRepairSingleOszAsync(
+        BeatmapSetEntry set,
+        string finalOszPath,
+        OsuApiClient api,
+        MirrorDownloader downloader,
+        bool noVideo,
+        CancellationToken ct)
+    {
+        if (set.Beatmaps.Count == 0 || set.Beatmaps.All(b => string.IsNullOrEmpty(b.Checksum)))
+        {
+            // Fallback for legacy catalog entries missing per-difficulty checksums
+            var fresh = await api.GetBeatmapSetAsync(set.Id, ct);
+            if (fresh is not null)
+            {
+                set = fresh;
+            }
+        }
+
+        bool ok = VerifyOszAgainstOfficial(finalOszPath, set, out int matched, out int total);
+        string method = "Verified";
+
+        if (!ok)
+        {
+            // Step 1: Patch existing .osz with official .osu files directly from osu.ppy.sh/osu/{id}
+            if (File.Exists(finalOszPath))
+            {
+                var patchCopy = finalOszPath + ".cand_patch.osz";
+                try
+                {
+                    File.Copy(finalOszPath, patchCopy, overwrite: true);
+                    if (await TryPatchOszWithOfficialOsuFilesAsync(patchCopy, set, api, ct) &&
+                        VerifyOszAgainstOfficial(patchCopy, set, out matched, out total))
+                    {
+                        File.Move(patchCopy, finalOszPath, overwrite: true);
+                        ok = true;
+                        method = "OfficialOsuPatch";
+                    }
+                }
+                finally
+                {
+                    FileUtils.SafeDeleteFile(patchCopy);
+                }
+            }
+
+            // Step 2: Try alternate mirrors if patching failed or .osz was missing/corrupt
+            if (!ok)
+            {
+                var repairMirrors = MirrorDownloader.BuildRepairMirrorList(set.Id, noVideo);
+                for (int m = 0; m < repairMirrors.Count; m++)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    var (mirrorName, url) = repairMirrors[m];
+                    var candPath = $"{finalOszPath}.cand_{m}.osz";
+
+                    try
+                    {
+                        var (dlOk, _, _) = await downloader.TryDownloadFileAsync(url, candPath, ct);
+                        if (!dlOk) continue;
+
+                        if (VerifyOszAgainstOfficial(candPath, set, out matched, out total))
+                        {
+                            File.Move(candPath, finalOszPath, overwrite: true);
+                            ok = true;
+                            method = mirrorName;
+                            break;
+                        }
+
+                        if (await TryPatchOszWithOfficialOsuFilesAsync(candPath, set, api, ct) &&
+                            VerifyOszAgainstOfficial(candPath, set, out matched, out total))
+                        {
+                            File.Move(candPath, finalOszPath, overwrite: true);
+                            ok = true;
+                            method = mirrorName + "+OfficialOsuPatch";
+                            break;
+                        }
+                    }
+                    finally
+                    {
+                        FileUtils.SafeDeleteFile(candPath);
+                    }
+                }
+            }
+        }
+
+        return new SingleOszRepairResult(ok, method, matched, total, set);
+    }
+
     public static async Task<(int Staged, int Patched, int MirrorFixed, int Failed)> VerifyRepairAndStageAllAsync(
         IReadOnlyList<BeatmapSetEntry> targets,
         IReadOnlyDictionary<int, long> targetTimestampsTicks,
@@ -189,94 +283,27 @@ public static class OszVerifierService
             ct.ThrowIfCancellationRequested();
 
             var set = targets[i];
-            if (set.Beatmaps.Count == 0 || set.Beatmaps.All(b => string.IsNullOrEmpty(b.Checksum)))
-            {
-                // Fallback for legacy catalog entries missing per-difficulty checksums
-                var fresh = await api.GetBeatmapSetAsync(set.Id, ct);
-                if (fresh is not null)
-                {
-                    set = fresh;
-                }
-            }
-
             var fileName = FileUtils.BuildOszFileName(set.Id, set.Artist, set.Title);
             var finalOszPath = Path.Combine(downloadsDir, fileName);
 
-            bool ok = VerifyOszAgainstOfficial(finalOszPath, set, out int matched, out int total);
-            string method = "Verified";
+            var repair = await VerifyAndRepairSingleOszAsync(set, finalOszPath, api, downloader, noVideo, ct);
+            set = repair.EffectiveSet;
 
-            if (ok)
+            if (repair.Success)
             {
-                alreadyValid++;
-            }
-            else
-            {
-                // Step 1: Patch existing .osz with official .osu files directly from osu.ppy.sh/osu/{id}
-                if (File.Exists(finalOszPath))
+                if (repair.Method == "Verified")
                 {
-                    var patchCopy = finalOszPath + ".cand_patch.osz";
-                    try
-                    {
-                        File.Copy(finalOszPath, patchCopy, overwrite: true);
-                        if (await TryPatchOszWithOfficialOsuFilesAsync(patchCopy, set, api, ct) &&
-                            VerifyOszAgainstOfficial(patchCopy, set, out matched, out total))
-                        {
-                            File.Move(patchCopy, finalOszPath, overwrite: true);
-                            ok = true;
-                            method = "OfficialOsuPatch";
-                            patchedCount++;
-                        }
-                    }
-                    finally
-                    {
-                        FileUtils.SafeDeleteFile(patchCopy);
-                    }
+                    alreadyValid++;
+                }
+                else if (repair.Method.Contains("OfficialOsuPatch", StringComparison.Ordinal))
+                {
+                    patchedCount++;
+                }
+                else
+                {
+                    mirrorFixedCount++;
                 }
 
-                // Step 2: Try alternate mirrors if patching failed or .osz was missing/corrupt
-                if (!ok)
-                {
-                    var repairMirrors = MirrorDownloader.BuildRepairMirrorList(set.Id, noVideo);
-                    for (int m = 0; m < repairMirrors.Count; m++)
-                    {
-                        ct.ThrowIfCancellationRequested();
-                        var (mirrorName, url) = repairMirrors[m];
-                        var candPath = $"{finalOszPath}.cand_{m}.osz";
-
-                        try
-                        {
-                            var (dlOk, _, _) = await downloader.TryDownloadFileAsync(url, candPath, ct);
-                            if (!dlOk) continue;
-
-                            if (VerifyOszAgainstOfficial(candPath, set, out matched, out total))
-                            {
-                                File.Move(candPath, finalOszPath, overwrite: true);
-                                ok = true;
-                                method = mirrorName;
-                                mirrorFixedCount++;
-                                break;
-                            }
-
-                            if (await TryPatchOszWithOfficialOsuFilesAsync(candPath, set, api, ct) &&
-                                VerifyOszAgainstOfficial(candPath, set, out matched, out total))
-                            {
-                                File.Move(candPath, finalOszPath, overwrite: true);
-                                ok = true;
-                                method = mirrorName + "+OfficialOsuPatch";
-                                patchedCount++;
-                                break;
-                            }
-                        }
-                        finally
-                        {
-                            FileUtils.SafeDeleteFile(candPath);
-                        }
-                    }
-                }
-            }
-
-            if (ok)
-            {
                 if (removeExistingFolderOnRepair)
                 {
                     foreach (var oldDir in Directory.GetDirectories(songsDir, $"{set.Id} *"))
@@ -302,17 +329,17 @@ public static class OszVerifierService
                     }
                 }
 
-                if (method != "Verified")
+                if (repair.Method != "Verified")
                 {
                     Console.WriteLine(
-                        $"      [{i + 1}/{targets.Count}] REPAIRED ({method}, {matched}/{total} diffs) Set {set.Id}: {set.Artist} - {set.Title}");
+                        $"      [{i + 1}/{targets.Count}] REPAIRED ({repair.Method}, {repair.MatchedDiffs}/{repair.TotalRequiredDiffs} diffs) Set {set.Id}: {set.Artist} - {set.Title}");
                 }
             }
             else
             {
                 failedCount++;
                 Console.WriteLine(
-                    $"      [{i + 1}/{targets.Count}] VERIFY FAILED ({matched}/{total} diffs) Set {set.Id}: {set.Artist} - {set.Title}");
+                    $"      [{i + 1}/{targets.Count}] VERIFY FAILED ({repair.MatchedDiffs}/{repair.TotalRequiredDiffs} diffs) Set {set.Id}: {set.Artist} - {set.Title}");
             }
         }
 

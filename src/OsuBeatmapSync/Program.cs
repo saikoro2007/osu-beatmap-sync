@@ -10,7 +10,7 @@ namespace OsuBeatmapSync;
 public static class Program
 {
     private static readonly string AppVersion =
-        Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.1.0";
+        Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.2.0";
 
     public static async Task<int> Main(string[] args)
     {
@@ -139,6 +139,17 @@ public static class Program
                 return 0;
             }
 
+            case "update":
+            {
+                var config = LoadAndValidateConfig(configPath, requireOsuPaths: true, requireCredentials: true);
+                bool skipCatalog = flags.Any(f => f.Equals("--skip-catalog", StringComparison.OrdinalIgnoreCase));
+                bool dryRun = flags.Any(f => f.Equals("--dry-run", StringComparison.OrdinalIgnoreCase));
+                bool autoYes = flags.Any(f => f.Equals("--yes", StringComparison.OrdinalIgnoreCase) || f.Equals("-y", StringComparison.OrdinalIgnoreCase));
+                int? limit = ParseIntOption(flags, "--limit");
+                await RunUpdateOutdatedAsync(config, dataDir, downloadsDir, backupsDir, logsDir, skipCatalog, dryRun, limit, isInteractive: !autoYes, ct);
+                return 0;
+            }
+
             case "restore":
             {
                 var config = LoadAndValidateConfig(configPath, requireOsuPaths: false, requireCredentials: false);
@@ -193,17 +204,18 @@ public static class Program
             if (File.Exists(dbPathInfo) && new FileInfo(dbPathInfo).Length < 1024)
             {
                 ConsoleUi.Warn(Loc.T(
-                    "  [Warning] osu!.db is unusually small (< 1 KB). Check [6] Settings if your osu! is installed elsewhere!",
-                    "  [警告] osu!.db が極端に小さい (< 1 KB) です。別フォルダに osu! がある場合は [6] 設定を確認してください！"));
+                    "  [Warning] osu!.db is unusually small (< 1 KB). Check [7] Settings if your osu! is installed elsewhere!",
+                    "  [警告] osu!.db が極端に小さい (< 1 KB) です。別フォルダに osu! がある場合は [7] 設定を確認してください！"));
             }
 
             Console.WriteLine("----------------------------------------------------------");
             Console.WriteLine(Loc.T("  [1] Align beatmap order (Date Added -> Ranked Date)", "  [1] 並び順を整列する（Date Added → 公式 Ranked 日時順）"));
             Console.WriteLine(Loc.T("  [2] Download missing / new beatmaps", "  [2] 未所持・新着譜面をダウンロードする"));
-            Console.WriteLine(Loc.T("  [3] Analyze library status (owned / missing / out-of-order)", "  [3] 所持状況を確認する（所持数・未所持数・順序ズレ）"));
-            Console.WriteLine(Loc.T("  [4] Update / rebuild beatmap catalog", "  [4] 公式譜面カタログを更新・再構築する"));
-            Console.WriteLine(Loc.T("  [5] Restore osu!.db from backup", "  [5] バックアップから osu!.db を復元する"));
-            Console.WriteLine(Loc.T("  [6] Settings / Re-run setup wizard", "  [6] 設定を変更する（セットアップ再実行）"));
+            Console.WriteLine(Loc.T("  [3] Update outdated owned beatmaps (keeps local/practice diffs)", "  [3] 更新がある所持譜面を最新にする（自作・練習用差分は保護）"));
+            Console.WriteLine(Loc.T("  [4] Analyze library status (owned / missing / outdated / out-of-order)", "  [4] 所持状況を確認する（所持数・未所持数・更新あり・順序ズレ）"));
+            Console.WriteLine(Loc.T("  [5] Update / rebuild beatmap catalog", "  [5] 公式譜面カタログを更新・再構築する"));
+            Console.WriteLine(Loc.T("  [6] Restore osu!.db from backup", "  [6] バックアップから osu!.db を復元する"));
+            Console.WriteLine(Loc.T("  [7] Settings / Re-run setup wizard", "  [7] 設定を変更する（セットアップ再実行）"));
             Console.WriteLine(Loc.T("  [0] Exit", "  [0] 終了"));
             Console.WriteLine();
             Console.Write(Loc.T("Select an option: ", "番号を選択してください: "));
@@ -229,11 +241,16 @@ public static class Program
                         break;
 
                     case "3":
-                        await RunAnalyzeAsync(config, dataDir, skipCatalog: false, ct);
+                        await RunUpdateOutdatedAsync(config, dataDir, downloadsDir, backupsDir, logsDir, skipCatalog: false, dryRun: false, limit: null, isInteractive: true, ct);
                         ConsoleUi.PauseIfInteractive(true);
                         break;
 
                     case "4":
+                        await RunAnalyzeAsync(config, dataDir, skipCatalog: false, ct);
+                        ConsoleUi.PauseIfInteractive(true);
+                        break;
+
+                    case "5":
                     {
                         bool full = ConsoleUi.PromptYesNo(
                             Loc.T(
@@ -248,12 +265,12 @@ public static class Program
                         break;
                     }
 
-                    case "5":
+                    case "6":
                         RunRestoreInteractive(config, backupsDir);
                         ConsoleUi.PauseIfInteractive(true);
                         break;
 
-                    case "6":
+                    case "7":
                         RunSetupWizard(config, configPath);
                         ConsoleUi.PauseIfInteractive(true);
                         break;
@@ -265,8 +282,8 @@ public static class Program
 
                     default:
                         ConsoleUi.Warn(Loc.T(
-                            "Invalid choice. Please enter a number from 0 to 6.",
-                            "無効な入力です。0〜6 の番号を入力してください。"));
+                            "Invalid choice. Please enter a number from 0 to 7.",
+                            "無効な入力です。0〜7 の番号を入力してください。"));
                         break;
                 }
             }
@@ -336,12 +353,14 @@ public static class Program
 
         ConsoleUi.Section(Loc.T("Analyzing Local osu! Library", "ローカル osu! ライブラリを解析しています"));
         var catalogPath = CatalogService.GetCatalogPath(dataDir);
+        var targetModes = config.GetTargetModeInts();
+        var targetStatuses = config.GetTargetStatuses();
         var sortedCatalog = CatalogService.LoadSortedCatalog(
             catalogPath,
-            config.GetTargetModeInts(),
-            config.GetTargetStatuses());
+            targetModes,
+            targetStatuses);
 
-        var result = LibraryAnalyzer.Analyze(sortedCatalog, config.ResolveOsuDbPath());
+        var result = LibraryAnalyzer.Analyze(sortedCatalog, config.ResolveOsuDbPath(), targetModes, targetStatuses);
 
         Console.WriteLine("==========================================================");
         Console.WriteLine(Loc.T(
@@ -350,6 +369,7 @@ public static class Program
         Console.WriteLine(Loc.T($"  Catalog beatmapsets     : {result.TotalCatalogSets:N0}", $"  カタログ総セット数      : {result.TotalCatalogSets:N0}"));
         Console.WriteLine(Loc.T($"  Owned beatmapsets       : {result.OwnedSetsCount:N0}", $"  所持済みセット数        : {result.OwnedSetsCount:N0}"));
         Console.WriteLine(Loc.T($"  Missing beatmapsets     : {result.MissingSets.Count:N0}", $"  未所持セット数          : {result.MissingSets.Count:N0}"));
+        Console.WriteLine(Loc.T($"  Outdated owned sets     : {result.OutdatedSets.Count:N0}", $"  更新ありの所持セット数  : {result.OutdatedSets.Count:N0}"));
         Console.WriteLine(Loc.T($"  Out-of-order owned sets : {result.OutOfOrderCount:N0}", $"  並び順ズレのあるセット数: {result.OutOfOrderCount:N0}"));
         Console.WriteLine(Loc.T($"  Total diffs in osu!.db  : {result.TotalDbRecords:N0}", $"  osu!.db 内の総難易度数  : {result.TotalDbRecords:N0}"));
         Console.WriteLine("==========================================================");
@@ -363,6 +383,18 @@ public static class Program
             foreach (var m in result.MissingSets.TakeLast(previewCount).Reverse())
             {
                 Console.WriteLine($"  [{m.Status}] Set {m.Id} ({m.RankedDate}): {m.Artist} - {m.Title}");
+            }
+        }
+
+        if (result.OutdatedSets.Count > 0)
+        {
+            var previewCount = Math.Min(10, result.OutdatedSets.Count);
+            Console.WriteLine(Loc.T(
+                $"\nMost recent {previewCount} outdated owned beatmapsets (run [3] Update to refresh):",
+                $"\n直近の更新あり所持譜面（最新 {previewCount} 件 / [3] で最新化できます）:"));
+            foreach (var o in result.OutdatedSets.TakeLast(previewCount).Reverse())
+            {
+                Console.WriteLine($"  [{o.Set.Status}] Set {o.Set.Id} ({o.MatchedTargetDiffs}/{o.TotalTargetDiffs} diffs up-to-date): {o.Set.Artist} - {o.Set.Title}");
             }
         }
     }
@@ -395,20 +427,22 @@ public static class Program
             "Step 2/4: Scanning osu!.db for Missing Beatmapsets",
             "Step 2/4: osu!.db をスキャンして未所持譜面を検出しています"));
         var catalogPath = CatalogService.GetCatalogPath(dataDir);
+        var targetModes = config.GetTargetModeInts();
+        var targetStatuses = config.GetTargetStatuses();
         var sortedCatalog = CatalogService.LoadSortedCatalog(
             catalogPath,
-            config.GetTargetModeInts(),
-            config.GetTargetStatuses());
+            targetModes,
+            targetStatuses);
 
         var dbPath = config.ResolveOsuDbPath();
         var songsDirCheck = config.ResolveSongsDirectory();
-        var analysis = LibraryAnalyzer.Analyze(sortedCatalog, dbPath);
+        var analysis = LibraryAnalyzer.Analyze(sortedCatalog, dbPath, targetModes, targetStatuses);
         Console.WriteLine(Loc.T(
             $"osu!.db : {dbPath} ({analysis.TotalDbRecords:N0} diffs)",
             $"osu!.db : {dbPath} ({analysis.TotalDbRecords:N0} 難易度)"));
         Console.WriteLine(Loc.T(
-            $"Owned   : {analysis.OwnedSetsCount:N0} / {analysis.TotalCatalogSets:N0} | Missing: {analysis.MissingSets.Count:N0} | Out-of-order: {analysis.OutOfOrderCount:N0}",
-            $"所持済み: {analysis.OwnedSetsCount:N0} / {analysis.TotalCatalogSets:N0} | 未所持: {analysis.MissingSets.Count:N0} | 順序ズレ: {analysis.OutOfOrderCount:N0}"));
+            $"Owned   : {analysis.OwnedSetsCount:N0} / {analysis.TotalCatalogSets:N0} | Missing: {analysis.MissingSets.Count:N0} | Outdated: {analysis.OutdatedSets.Count:N0} | Out-of-order: {analysis.OutOfOrderCount:N0}",
+            $"所持済み: {analysis.OwnedSetsCount:N0} / {analysis.TotalCatalogSets:N0} | 未所持: {analysis.MissingSets.Count:N0} | 更新あり: {analysis.OutdatedSets.Count:N0} | 順序ズレ: {analysis.OutOfOrderCount:N0}"));
 
         if (analysis.OwnedSetsCount == 0 &&
             Directory.Exists(songsDirCheck) &&
@@ -417,10 +451,10 @@ public static class Program
             ConsoleUi.Warn(Loc.T(
                 "\n[Warning] 0 owned beatmapsets matched in osu!.db, but your Songs folder is NOT empty!\n" +
                 "          Your config.json may be pointing to an old or empty osu!.db.\n" +
-                "          Please check [6] Settings and confirm the correct osu! folder before downloading.",
+                "          Please check [7] Settings and confirm the correct osu! folder before downloading.",
                 "\n[警告] osu!.db から所持済み譜面が 0 件と判定されましたが、Songs フォルダには譜面が存在します！\n" +
                 "       古い・空の osu!.db を参照している可能性があります。\n" +
-                "       ダウンロードする前に [6] 設定 で正しい osu! フォルダを確認してください。"));
+                "       ダウンロードする前に [7] 設定 で正しい osu! フォルダを確認してください。"));
         }
 
         if (analysis.MissingSets.Count == 0)
@@ -589,6 +623,220 @@ public static class Program
         Console.WriteLine(Loc.T(
             "  2. Close osu! and run [1] Align beatmap order (or 'OsuBeatmapSync align').",
             "  2. 展開が終わったら osu! を終了し、[1] 並び順を整列する を実行してください。"));
+    }
+
+    private static async Task RunUpdateOutdatedAsync(
+        AppConfig config,
+        string dataDir,
+        string downloadsDir,
+        string backupsDir,
+        string logsDir,
+        bool skipCatalog,
+        bool dryRun,
+        int? limit,
+        bool isInteractive,
+        CancellationToken ct)
+    {
+        EnsureOsuPaths(config);
+        if (!dryRun)
+        {
+            EnsureCredentials(config);
+            if (OsuDbService.IsOsuRunning())
+            {
+                throw new InvalidOperationException(Loc.T(
+                    "osu! is currently running! Please close osu! before updating existing beatmaps so Songs folders can be safely replaced.",
+                    "osu! が起動中です！既存譜面フォルダを安全に更新するため、先に osu! を終了してから実行してください。"));
+            }
+        }
+
+        using var api = config.HasValidCredentials()
+            ? new OsuApiClient(config.ClientId, config.ClientSecret)
+            : null;
+
+        if (!skipCatalog || !File.Exists(CatalogService.GetCatalogPath(dataDir)))
+        {
+            if (api is null)
+            {
+                if (!File.Exists(CatalogService.GetCatalogPath(dataDir)))
+                {
+                    EnsureCredentials(config);
+                }
+            }
+            else
+            {
+                ConsoleUi.Section(Loc.T(
+                    "Step 1/4: Updating Official Beatmap Catalog (including post-rank updates)",
+                    "Step 1/4: 公式譜面カタログを更新しています（事後更新チェック含む）"));
+                await CatalogService.UpdateCatalogAsync(api, dataDir, forceFullRebuild: false, ct);
+            }
+        }
+
+        ConsoleUi.Section(Loc.T(
+            "Step 2/4: Scanning osu!.db for Outdated Owned Beatmapsets",
+            "Step 2/4: osu!.db をスキャンして更新がある所持譜面を検出しています"));
+        var catalogPath = CatalogService.GetCatalogPath(dataDir);
+        var targetModes = config.GetTargetModeInts();
+        var targetStatuses = config.GetTargetStatuses();
+        var sortedCatalog = CatalogService.LoadSortedCatalog(catalogPath, targetModes, targetStatuses);
+
+        var dbPath = config.ResolveOsuDbPath();
+        var songsDir = config.ResolveSongsDirectory();
+        var analysis = LibraryAnalyzer.Analyze(sortedCatalog, dbPath, targetModes, targetStatuses);
+
+        Console.WriteLine(Loc.T(
+            $"osu!.db  : {dbPath} ({analysis.TotalDbRecords:N0} diffs)",
+            $"osu!.db  : {dbPath} ({analysis.TotalDbRecords:N0} 難易度)"));
+        Console.WriteLine(Loc.T(
+            $"Owned    : {analysis.OwnedSetsCount:N0} / {analysis.TotalCatalogSets:N0} | Outdated: {analysis.OutdatedSets.Count:N0} | Missing: {analysis.MissingSets.Count:N0}",
+            $"所持済み : {analysis.OwnedSetsCount:N0} / {analysis.TotalCatalogSets:N0} | 更新あり: {analysis.OutdatedSets.Count:N0} | 未所持: {analysis.MissingSets.Count:N0}"));
+
+        if (analysis.OutdatedSets.Count == 0)
+        {
+            ConsoleUi.Success(Loc.T(
+                "\nAll owned target beatmapsets are already up-to-date with the official catalog!",
+                "\n所持している対象譜面はすべて公式カタログの最新状態です！"));
+            ConsoleUi.Info(Loc.T(
+                "Tip: If your local catalog.jsonl was built a long time ago, run [5] Rebuild catalog (--full) once to refresh all historical checksums.",
+                "ヒント: 既存の catalog.jsonl をかなり前に作成した場合は、[5] カタログ再構築（--full）を一度実行すると過去の事後更新も漏れなく検出できます。"));
+            return;
+        }
+
+        var targets = analysis.OutdatedSets;
+        var previewCount = Math.Min(10, targets.Count);
+        Console.WriteLine(Loc.T(
+            $"\nMost recent {previewCount} outdated owned beatmapset(s):",
+            $"\n直近の更新対象譜面（最新 {previewCount} 件）:"));
+        foreach (var o in targets.TakeLast(previewCount).Reverse())
+        {
+            Console.WriteLine($"  [{o.Set.Status}] Set {o.Set.Id} ({o.MatchedTargetDiffs}/{o.TotalTargetDiffs} diffs up-to-date): {o.Set.Artist} - {o.Set.Title}");
+        }
+
+        if (dryRun)
+        {
+            ConsoleUi.Info(Loc.T(
+                $"\n[Dry Run] Found {targets.Count:N0} outdated beatmapset(s). No files were downloaded or modified.",
+                $"\n[Dry Run] 更新が必要な譜面が {targets.Count:N0} セット見つかりました（ファイルのダウンロード・変更は行っていません）。"));
+            return;
+        }
+
+        if (limit.HasValue && limit.Value > 0 && limit.Value < targets.Count)
+        {
+            targets = targets.Take(limit.Value).ToList();
+            ConsoleUi.Info(Loc.T(
+                $"\nLimiting this batch to {targets.Count:N0} outdated beatmapset(s) (--limit).",
+                $"\n今回の更新上限を {targets.Count:N0} セットに制限します (--limit)。"));
+        }
+        else if (isInteractive)
+        {
+            bool defaultToCancel = targets.Count >= 500;
+            Console.WriteLine();
+            ConsoleUi.Info(Loc.T(
+                "Local / practice .osu diffs and extra local assets in existing folders are automatically preserved.",
+                "※ 既存フォルダ内の自作・練習用 .osu 差分や独自音声などのローカル追加ファイルは自動的に新 .osz へ引き継ぎ保護されます。"));
+
+            if (defaultToCancel)
+            {
+                ConsoleUi.Warn(Loc.T(
+                    $"Found {targets.Count:N0} outdated beatmapsets.",
+                    $"更新が必要な譜面が {targets.Count:N0} セット見つかりました。"));
+                Console.WriteLine(Loc.T(
+                    "Enter a batch limit (e.g. 100), 'all' to update all outdated sets, or 0/n/Enter to cancel.",
+                    "件数指定（例: 100）、全件更新なら 'all'、中止するなら 0 / n / Enter を入力してください。"));
+            }
+            else
+            {
+                ConsoleUi.Info(Loc.T(
+                    $"Found {targets.Count:N0} outdated beatmapset(s) to update.",
+                    $"更新対象の譜面が {targets.Count:N0} セット見つかりました。"));
+            }
+
+            while (true)
+            {
+                var promptLabel = defaultToCancel
+                    ? Loc.T(
+                        "How many outdated sets to update? (number / 'all' / 0 or Enter = cancel)",
+                        "何セット更新しますか？ (件数 / 'all' / 0 または Enter で中止)")
+                    : Loc.T(
+                        $"How many outdated sets to update? (Enter = all {targets.Count:N0}, 0/n = cancel, or a number)",
+                        $"何セット更新しますか？ (Enter = 更新あり {targets.Count:N0} 件すべて, 0/n = 中止, または件数指定)");
+                var defaultVal = defaultToCancel ? "0" : targets.Count.ToString();
+                var input = ConsoleUi.Prompt(promptLabel, defaultVal);
+
+                var parsed = ParseSyncBatchChoice(input, targets.Count, defaultToCancel);
+                if (parsed is null)
+                {
+                    ConsoleUi.Warn(Loc.T(
+                        "Invalid input. Enter a positive number, 'all', or '0' / 'n' to cancel.",
+                        "無効な入力です。正の整数、'all'、または中止する場合は '0' / 'n' を入力してください。"));
+                    continue;
+                }
+
+                if (parsed.Value <= 0)
+                {
+                    ConsoleUi.Info(Loc.T("Update cancelled.", "更新をキャンセルしました。"));
+                    return;
+                }
+
+                if (parsed.Value < targets.Count)
+                {
+                    targets = targets.Take(parsed.Value).ToList();
+                }
+
+                break;
+            }
+        }
+
+        ConsoleUi.Section(Loc.T(
+            $"Step 3/4: Downloading Latest Archives for {targets.Count:N0} Outdated Beatmapset(s)",
+            $"Step 3/4: 更新対象 {targets.Count:N0} セットの最新アーカイブをダウンロードしています"));
+        using var downloader = new MirrorDownloader();
+        await downloader.DownloadAllAsync(
+            targets.Select(t => t.Set).ToList(),
+            downloadsDir,
+            logsDir,
+            config.NoVideo,
+            config.MaxConcurrency,
+            ct);
+
+        ConsoleUi.Section(Loc.T(
+            "Step 4/4: Verifying Official MD5, Preserving Local Diffs & Staging into Songs",
+            "Step 4/4: 公式 MD5 検証・ローカル差分保護マージおよび Songs への配置"));
+        var targetTicks = CatalogService.ComputeTargetTimestampsTicks(sortedCatalog);
+        var summary = await BeatmapUpdaterService.UpdateOutdatedSetsAsync(
+            targets,
+            targetTicks,
+            downloadsDir,
+            songsDir,
+            backupsDir,
+            api!,
+            downloader,
+            config.NoVideo,
+            ct);
+
+        ConsoleUi.Success(Loc.T(
+            $"\nUpdated {summary.UpdatedSets:N0} beatmapset(s) in: {songsDir}",
+            $"\n{summary.UpdatedSets:N0} セットの更新版 .osz を配置しました: {songsDir}"));
+        if (summary.SetsWithPreservedFiles > 0)
+        {
+            ConsoleUi.Info(Loc.T(
+                $"Preserved local files in {summary.SetsWithPreservedFiles:N0} set(s): {summary.TotalPreservedOsuFiles:N0} .osu diff(s), {summary.TotalPreservedAssetFiles:N0} asset(s). Safety .osu backups saved under backups/preserved_osu/.",
+                $"{summary.SetsWithPreservedFiles:N0} セットでローカル追加ファイルを保護・マージしました（.osu: {summary.TotalPreservedOsuFiles:N0} 件 / 素材: {summary.TotalPreservedAssetFiles:N0} 件）。念のため backups/preserved_osu/ にもコピーを保存しています。"));
+        }
+
+        if (summary.FailedSets > 0)
+        {
+            ConsoleUi.Warn(Loc.T(
+                $"Failed sets: {summary.FailedSets:N0} (existing folders for failed sets were left untouched).",
+                $"失敗したセット: {summary.FailedSets:N0} 件（失敗したセットの既存フォルダは変更せずそのまま残しています）。"));
+        }
+
+        ConsoleUi.Warn(Loc.T("\nNext steps:", "\n次の手順:"));
+        Console.WriteLine(Loc.T(
+            "  1. Launch osu! and enter Song Select so osu! extracts and imports the updated .osz files.",
+            "  1. osu! を起動して Song Select（Play）画面を開き、更新された .osz を展開・登録させます。"));
+        Console.WriteLine(Loc.T(
+            "  2. Close osu! and run [1] Align beatmap order (or 'OsuBeatmapSync align') to keep Ranked order.",
+            "  2. 展開が終わったら osu! を終了し、[1] 並び順を整列する を実行して Ranked 順を維持してください。"));
     }
 
     private static async Task EnsureCatalogReadyAsync(AppConfig config, string dataDir, bool skipCatalog, CancellationToken ct)
@@ -874,7 +1122,7 @@ public static class Program
         {
             throw new InvalidOperationException(Loc.T(
                 $"{err} Run 'OsuBeatmapSync setup' to configure your osu! paths.",
-                $"{err} 設定（[6] または 'OsuBeatmapSync setup'）から osu! のパスを設定してください。"));
+                $"{err} 設定（[7] または 'OsuBeatmapSync setup'）から osu! のパスを設定してください。"));
         }
     }
 
@@ -988,17 +1236,18 @@ public static class Program
         Console.WriteLine(Loc.T("  OsuBeatmapSync setup               Run interactive configuration wizard", "  OsuBeatmapSync setup               対話式セットアップを実行"));
         Console.WriteLine(Loc.T("  OsuBeatmapSync align [options]     Align Date Added order in osu!.db to official Ranked dates", "  OsuBeatmapSync align [options]     osu!.db の並び順を公式 Ranked 日時順に整列"));
         Console.WriteLine(Loc.T("  OsuBeatmapSync sync [options]      Download, MD5-verify, and stage missing beatmaps into Songs", "  OsuBeatmapSync sync [options]      未所持譜面のDL・MD5検証・Songs配置を実行"));
-        Console.WriteLine(Loc.T("  OsuBeatmapSync analyze [options]   Check owned, missing, and out-of-order beatmapset counts", "  OsuBeatmapSync analyze [options]   所持数・未所持数・順序ズレの確認のみ実行"));
+        Console.WriteLine(Loc.T("  OsuBeatmapSync update [options]    Update outdated owned beatmaps while preserving local/practice diffs", "  OsuBeatmapSync update [options]    更新がある所持譜面を最新化（自作・練習用差分を保護）"));
+        Console.WriteLine(Loc.T("  OsuBeatmapSync analyze [options]   Check owned, missing, outdated, and out-of-order beatmapset counts", "  OsuBeatmapSync analyze [options]   所持数・未所持数・更新あり・順序ズレの確認のみ実行"));
         Console.WriteLine(Loc.T("  OsuBeatmapSync update-catalog      Update local beatmap catalog from osu! API v2", "  OsuBeatmapSync update-catalog      公式カタログを osu! API v2 から更新"));
         Console.WriteLine(Loc.T("  OsuBeatmapSync restore             Restore osu!.db from an automatic backup", "  OsuBeatmapSync restore             自動バックアップから osu!.db を復元"));
         Console.WriteLine();
         Console.WriteLine(Loc.T("Options:", "オプション:"));
         Console.WriteLine(Loc.T("  --lang <auto|en|ja>  Override display language (default: auto-detect from OS)", "  --lang <auto|en|ja>  表示言語を指定（既定: OS 言語から自動判定）"));
-        Console.WriteLine(Loc.T("  --dry-run            (align) Preview changes without modifying osu!.db", "  --dry-run            (align) osu!.db を変更せずに更新予定件数を確認"));
+        Console.WriteLine(Loc.T("  --dry-run            (align/update) Preview changes without downloading or modifying files", "  --dry-run            (align/update) ファイルを変更・DLせずに予定件数を確認"));
         Console.WriteLine(Loc.T("  --no-disk-sync       (align) Update osu!.db only; skip updating .osu/folder timestamps on disk", "  --no-disk-sync       (align) osu!.db のみ更新（ディスク日時同期をスキップ）"));
-        Console.WriteLine(Loc.T("  --limit N            (sync) Download at most N missing beatmapsets in this run", "  --limit N            (sync) 今回のダウンロード上限を N セットに制限"));
-        Console.WriteLine(Loc.T("  --yes, -y            (sync) Skip interactive confirmation prompts", "  --yes, -y            (sync) 確認プロンプトをスキップ"));
-        Console.WriteLine(Loc.T("  --skip-catalog       (align/sync/analyze) Skip osu! API catalog update and use local catalog.jsonl", "  --skip-catalog       (align/sync/analyze) カタログ更新をスキップし既存ファイルを使用"));
+        Console.WriteLine(Loc.T("  --limit N            (sync/update) Process at most N beatmapsets in this run", "  --limit N            (sync/update) 今回の処理上限を N セットに制限"));
+        Console.WriteLine(Loc.T("  --yes, -y            (sync/update) Skip interactive confirmation prompts", "  --yes, -y            (sync/update) 確認プロンプトをスキップ"));
+        Console.WriteLine(Loc.T("  --skip-catalog       (align/sync/update/analyze) Skip osu! API catalog update and use local catalog.jsonl", "  --skip-catalog       (align/sync/update/analyze) カタログ更新をスキップし既存ファイルを使用"));
         Console.WriteLine(Loc.T("  --full               (update-catalog) Force a complete catalog rebuild from scratch", "  --full               (update-catalog) カタログを最初から全件再構築"));
     }
 }
