@@ -82,33 +82,71 @@ public sealed class OsuApiClient : IDisposable
         }
     }
 
-    public async Task<JsonDocument> SearchLeaderboardPageAsync(string? cursorString, CancellationToken ct = default)
+    public static string BuildSearchLeaderboardUrl(string sort, string? cursorString)
     {
-        var url = "https://osu.ppy.sh/api/v2/beatmapsets/search?s=leaderboard&sort=ranked_desc";
+        var url = $"https://osu.ppy.sh/api/v2/beatmapsets/search?s=leaderboard&sort={Uri.EscapeDataString(sort)}&nsfw=true";
         if (!string.IsNullOrEmpty(cursorString))
         {
             url += "&cursor_string=" + Uri.EscapeDataString(cursorString);
         }
 
-        return await GetJsonWithRetryAsync(url, ct);
+        return url;
+    }
+
+    public async Task<JsonDocument> SearchLeaderboardPageAsync(string? cursorString, CancellationToken ct = default)
+    {
+        return await GetJsonWithRetryAsync(BuildSearchLeaderboardUrl("ranked_desc", cursorString), ct);
     }
 
     public async Task<JsonDocument> SearchLeaderboardUpdatedPageAsync(string? cursorString, CancellationToken ct = default)
     {
-        var url = "https://osu.ppy.sh/api/v2/beatmapsets/search?s=leaderboard&sort=updated_desc";
-        if (!string.IsNullOrEmpty(cursorString))
-        {
-            url += "&cursor_string=" + Uri.EscapeDataString(cursorString);
-        }
-
-        return await GetJsonWithRetryAsync(url, ct);
+        return await GetJsonWithRetryAsync(BuildSearchLeaderboardUrl("updated_desc", cursorString), ct);
     }
 
     public async Task<BeatmapSetEntry?> GetBeatmapSetAsync(int setId, CancellationToken ct = default)
     {
+        var (entry, _) = await TryGetBeatmapSetAsync(setId, ct);
+        return entry;
+    }
+
+    public async Task<(BeatmapSetEntry? Entry, string UnresolvedReason)> TryGetBeatmapSetAsync(int setId, CancellationToken ct = default)
+    {
         var url = $"https://osu.ppy.sh/api/v2/beatmapsets/{setId}";
-        using var doc = await GetJsonWithRetryAsync(url, ct);
-        return ParseBeatmapSet(doc.RootElement);
+        using var doc = await GetJsonOrNullOnNotFoundAsync(url, ct);
+        if (doc is null)
+        {
+            return (null, "not_found");
+        }
+
+        var entry = ParseBeatmapSet(doc.RootElement);
+        if (entry is null)
+        {
+            var status = GetString(doc.RootElement, "status");
+            return (null, string.IsNullOrEmpty(status) ? "unparseable" : $"status:{status}");
+        }
+
+        return (entry, "");
+    }
+
+    public async Task<int?> TryResolveSetIdByBeatmapIdAsync(int beatmapId, CancellationToken ct = default)
+    {
+        var url = $"https://osu.ppy.sh/api/v2/beatmaps/{beatmapId}";
+        using var doc = await GetJsonOrNullOnNotFoundAsync(url, ct);
+        if (doc is null)
+        {
+            return null;
+        }
+
+        if (doc.RootElement.TryGetProperty("beatmapset_id", out var sidEl) && sidEl.ValueKind == JsonValueKind.Number)
+        {
+            var sid = sidEl.GetInt32();
+            if (sid > 0)
+            {
+                return sid;
+            }
+        }
+
+        return null;
     }
 
     public async Task<byte[]?> DownloadOfficialOsuFileAsync(int beatmapId, CancellationToken ct = default)
@@ -137,6 +175,17 @@ public sealed class OsuApiClient : IDisposable
 
     private async Task<JsonDocument> GetJsonWithRetryAsync(string url, CancellationToken ct)
     {
+        return await GetJsonInternalAsync(url, allowNotFound: false, ct)
+            ?? throw new HttpRequestException($"Unexpected null response from {url}");
+    }
+
+    private async Task<JsonDocument?> GetJsonOrNullOnNotFoundAsync(string url, CancellationToken ct)
+    {
+        return await GetJsonInternalAsync(url, allowNotFound: true, ct);
+    }
+
+    private async Task<JsonDocument?> GetJsonInternalAsync(string url, bool allowNotFound, CancellationToken ct)
+    {
         const int maxRetries = 8;
         for (int attempt = 1; ; attempt++)
         {
@@ -153,6 +202,11 @@ public sealed class OsuApiClient : IDisposable
                 {
                     await EnsureAccessTokenAsync(forceRefresh: true, ct);
                     continue;
+                }
+
+                if (allowNotFound && (resp.StatusCode == HttpStatusCode.NotFound || resp.StatusCode == HttpStatusCode.Gone))
+                {
+                    return null;
                 }
 
                 if (resp.StatusCode == HttpStatusCode.TooManyRequests || (int)resp.StatusCode >= 500)
@@ -235,6 +289,15 @@ public sealed class OsuApiClient : IDisposable
             }
         }
 
+        bool nsfw = item.TryGetProperty("nsfw", out var nsfwEl) && nsfwEl.ValueKind == JsonValueKind.True;
+        bool availabilityRestricted = false;
+        if (item.TryGetProperty("availability", out var availEl) && availEl.ValueKind == JsonValueKind.Object)
+        {
+            bool dlDisabled = availEl.TryGetProperty("download_disabled", out var dlEl) && dlEl.ValueKind == JsonValueKind.True;
+            string moreInfo = GetString(availEl, "more_information");
+            availabilityRestricted = dlDisabled || !string.IsNullOrWhiteSpace(moreInfo);
+        }
+
         return new BeatmapSetEntry
         {
             Id = idEl.GetInt32(),
@@ -245,6 +308,8 @@ public sealed class OsuApiClient : IDisposable
             RankedDate = GetString(item, "ranked_date"),
             LastUpdated = GetString(item, "last_updated"),
             Video = item.TryGetProperty("video", out var vidEl) && vidEl.ValueKind == JsonValueKind.True,
+            Nsfw = nsfw,
+            AvailabilityRestricted = availabilityRestricted,
             Modes = modes,
             BeatmapIds = beatmapIds,
             Beatmaps = beatmaps

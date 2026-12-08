@@ -1,12 +1,19 @@
+using System.Globalization;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using OsuBeatmapSync.Models;
 using OsuBeatmapSync.Utils;
 
 namespace OsuBeatmapSync.Services;
 
-public static class CatalogService
+public static partial class CatalogService
 {
+    private const int UnresolvableCacheDays = 30;
+
+    [GeneratedRegex(@"^(\d+)\s+")]
+    private static partial Regex StrictFolderPrefixRegex();
+
     private static readonly JsonSerializerOptions CompactJson = new()
     {
         WriteIndented = false,
@@ -21,6 +28,7 @@ public static class CatalogService
 
     public static string GetCatalogPath(string dataDir) => Path.Combine(dataDir, "catalog.jsonl");
     public static string GetStatePath(string dataDir) => Path.Combine(dataDir, "fetch_state.json");
+    public static string GetUnresolvablePath(string dataDir) => Path.Combine(dataDir, "unresolvable_sets.json");
 
     public static async Task<int> UpdateCatalogAsync(
         OsuApiClient api,
@@ -45,10 +53,11 @@ public static class CatalogService
             }
         }
 
-        var needsFullFetch = forceFullRebuild || !File.Exists(catalogPath) || state is not { FullFetchCompleted: true };
+        var needsNsfwMigration = !forceFullRebuild && File.Exists(catalogPath) && state is { FullFetchCompleted: true, IncludesNsfw: false };
+        var needsFullFetch = forceFullRebuild || !File.Exists(catalogPath) || state is not { FullFetchCompleted: true } || needsNsfwMigration;
         if (needsFullFetch)
         {
-            return await FetchFullCatalogAsync(api, dataDir, forceFullRebuild, ct);
+            return await FetchFullCatalogAsync(api, dataDir, forceFullRebuild, needsNsfwMigration, ct);
         }
 
         return await FetchIncrementalAsync(api, dataDir, state, ct);
@@ -58,17 +67,41 @@ public static class CatalogService
         OsuApiClient api,
         string dataDir,
         bool forceFullRebuild,
+        bool isNsfwMigration,
         CancellationToken ct)
     {
         var catalogPath = GetCatalogPath(dataDir);
         var statePath = GetStatePath(dataDir);
+        var unresolvablePath = GetUnresolvablePath(dataDir);
         var rebuildPath = Path.Combine(dataDir, "catalog.rebuild.jsonl");
         var targetWritePath = forceFullRebuild && File.Exists(catalogPath) ? rebuildPath : catalogPath;
 
+        var preservedRestrictedSets = new Dictionary<int, BeatmapSetEntry>();
         if (forceFullRebuild)
         {
+            if (File.Exists(catalogPath))
+            {
+                foreach (var line in File.ReadLines(catalogPath, Encoding.UTF8))
+                {
+                    if (string.IsNullOrWhiteSpace(line)) continue;
+                    var existing = JsonSerializer.Deserialize<BeatmapSetEntry>(line, CompactJson);
+                    if (existing is { Id: > 0, AvailabilityRestricted: true })
+                    {
+                        preservedRestrictedSets[existing.Id] = existing;
+                    }
+                }
+            }
+
             if (File.Exists(rebuildPath)) File.Delete(rebuildPath);
             if (File.Exists(statePath)) File.Delete(statePath);
+            if (File.Exists(unresolvablePath)) File.Delete(unresolvablePath);
+        }
+
+        if (isNsfwMigration)
+        {
+            ConsoleUi.Info(Loc.T(
+                "Existing catalog was created without Explicit (NSFW) beatmaps. Running a one-time refresh to add them (resumable on Ctrl+C)...",
+                "既存のカタログには Explicit（NSFW）譜面が含まれていないため、1回限りの補完スキャンを実行します（Ctrl+C で中断再開可能）..."));
         }
 
         Console.WriteLine(Loc.T(
@@ -169,7 +202,8 @@ public static class CatalogService
                     PageCount = pageCount,
                     LastRankedDate = lastRankedDate,
                     UpdatedAtUtc = nowIso,
-                    LastUpdatedCheckUtc = completed ? nowIso : ""
+                    LastUpdatedCheckUtc = completed ? nowIso : "",
+                    IncludesNsfw = completed
                 });
 
                 if (pageCount == 1 || pageCount % 25 == 0 || completed)
@@ -193,6 +227,27 @@ public static class CatalogService
 
                 // Gentle rate limit (~200ms between search pages)
                 await Task.Delay(200, ct);
+            }
+
+            if (preservedRestrictedSets.Count > 0)
+            {
+                int restoredRestricted = 0;
+                foreach (var kv in preservedRestrictedSets)
+                {
+                    if (seenIds.Add(kv.Key))
+                    {
+                        await sw.WriteLineAsync(JsonSerializer.Serialize(kv.Value, CompactJson));
+                        restoredRestricted++;
+                    }
+                }
+
+                if (restoredRestricted > 0)
+                {
+                    await sw.FlushAsync(ct);
+                    Console.WriteLine(Loc.T(
+                        $"      Preserved {restoredRestricted:N0} cached copyright/DMCA-restricted set(s) across full rebuild.",
+                        $"      フル再構築に伴いキャッシュ済みの権利者制限（DMCA）譜面 {restoredRestricted:N0} セットを引き継ぎました。"));
+                }
             }
         }
 
@@ -396,7 +451,8 @@ public static class CatalogService
             PageCount = 0,
             LastRankedDate = maxExistingDate.ToString("yyyy-MM-ddTHH:mm:ssZ"),
             UpdatedAtUtc = nowIso,
-            LastUpdatedCheckUtc = nowIso
+            LastUpdatedCheckUtc = nowIso,
+            IncludesNsfw = true
         });
 
         Console.WriteLine(Loc.T(
@@ -488,6 +544,285 @@ public static class CatalogService
         }
 
         return result;
+    }
+
+    public static (List<int> CandidateSetIds, List<int> CandidateDiffIds) FindUnresolvedLeaderboardCandidates(
+        string dbPath,
+        string catalogPath,
+        HashSet<int>? targetModes = null,
+        HashSet<string>? targetStatuses = null)
+    {
+        var fullCatalog = File.Exists(catalogPath)
+            ? LoadSortedCatalog(catalogPath, targetModes: null, targetStatuses: null)
+            : new List<BeatmapSetEntry>();
+
+        var (catalogSetIds, diffIdToSetId, md5ToSetId) = OsuDbService.BuildLookupMaps(fullCatalog);
+        var scan = OsuDbService.ScanOsuDb(dbPath, diffIdToSetId, md5ToSetId, catalogSetIds);
+
+        var candidateSetIds = new HashSet<int>();
+        var candidateDiffIds = new HashSet<int>();
+        var folderRegex = StrictFolderPrefixRegex();
+
+        foreach (var r in scan.Records)
+        {
+            if (r.ResolvedSetId > 0)
+            {
+                continue;
+            }
+
+            string? mappedStatus = r.RankedStatus switch
+            {
+                4 => "ranked",
+                5 => "approved",
+                7 => "loved",
+                _ => null
+            };
+            if (mappedStatus is null)
+            {
+                continue;
+            }
+
+            if (targetStatuses is not null && !targetStatuses.Contains(mappedStatus))
+            {
+                continue;
+            }
+
+            if (targetModes is not null && !targetModes.Contains(r.Mode))
+            {
+                continue;
+            }
+
+            if (r.SetId > 0)
+            {
+                if (!catalogSetIds.Contains(r.SetId))
+                {
+                    candidateSetIds.Add(r.SetId);
+                }
+            }
+            else if (r.DiffId > 0)
+            {
+                if (!diffIdToSetId.ContainsKey(r.DiffId))
+                {
+                    candidateDiffIds.Add(r.DiffId);
+                }
+            }
+            else if (!string.IsNullOrWhiteSpace(r.FolderName))
+            {
+                var m = folderRegex.Match(r.FolderName);
+                if (m.Success && int.TryParse(m.Groups[1].Value, out var folderSetId) && folderSetId > 0)
+                {
+                    if (!catalogSetIds.Contains(folderSetId))
+                    {
+                        candidateSetIds.Add(folderSetId);
+                    }
+                }
+            }
+        }
+
+        var sortedSets = candidateSetIds.OrderBy(id => id).ToList();
+        var sortedDiffs = candidateDiffIds.OrderBy(id => id).ToList();
+        return (sortedSets, sortedDiffs);
+    }
+
+    public static async Task<int> BackfillMissingSetsFromDbAsync(
+        OsuApiClient api,
+        string dataDir,
+        string dbPath,
+        HashSet<int>? targetModes = null,
+        HashSet<string>? targetStatuses = null,
+        CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(dbPath) || !File.Exists(dbPath))
+        {
+            return 0;
+        }
+
+        Directory.CreateDirectory(dataDir);
+        var catalogPath = GetCatalogPath(dataDir);
+        var unresolvablePath = GetUnresolvablePath(dataDir);
+
+        var (rawSetIds, rawDiffIds) = FindUnresolvedLeaderboardCandidates(dbPath, catalogPath, targetModes, targetStatuses);
+        if (rawSetIds.Count == 0 && rawDiffIds.Count == 0)
+        {
+            return 0;
+        }
+
+        var unresolvable = LoadUnresolvableCache(unresolvablePath);
+        var nowUtc = DateTime.UtcNow;
+
+        bool IsFreshlyCachedUnresolvable(string key)
+        {
+            if (!unresolvable.TryGetValue(key, out var rec))
+            {
+                return false;
+            }
+
+            if (DateTimeOffset.TryParse(
+                    rec.CheckedAtUtc,
+                    CultureInfo.InvariantCulture,
+                    DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal,
+                    out var checkedAt))
+            {
+                return (nowUtc - checkedAt.UtcDateTime).TotalDays < UnresolvableCacheDays;
+            }
+
+            return false;
+        }
+
+        var pendingSetIds = rawSetIds.Where(id => !IsFreshlyCachedUnresolvable($"set:{id}")).ToList();
+        var pendingDiffIds = rawDiffIds.Where(id => !IsFreshlyCachedUnresolvable($"diff:{id}")).ToList();
+
+        if (pendingSetIds.Count == 0 && pendingDiffIds.Count == 0)
+        {
+            return 0;
+        }
+
+        Console.WriteLine(Loc.T(
+            $"      Found {pendingSetIds.Count + pendingDiffIds.Count:N0} owned Ranked/Approved/Loved beatmap(s) absent from search index (e.g. DMCA/copyright-restricted). Fetching official metadata...",
+            $"      検索カタログに未収載の所持 Ranked/Approved/Loved 譜面（権利者削除・DMCA 等）を {pendingSetIds.Count + pendingDiffIds.Count:N0} 件検出しました。公式メタデータを個別取得しています..."));
+
+        var existingCatalogIds = new HashSet<int>();
+        if (File.Exists(catalogPath))
+        {
+            foreach (var line in File.ReadLines(catalogPath, Encoding.UTF8))
+            {
+                if (string.IsNullOrWhiteSpace(line)) continue;
+                var entry = JsonSerializer.Deserialize<BeatmapSetEntry>(line, CompactJson);
+                if (entry is { Id: > 0 }) existingCatalogIds.Add(entry.Id);
+            }
+        }
+
+        var resolvedSetQueue = new List<int>(pendingSetIds);
+        var queuedSetIds = new HashSet<int>(pendingSetIds);
+        bool unresolvableDirty = false;
+        int added = 0;
+        int skipped = 0;
+
+        try
+        {
+            await api.EnsureAccessTokenAsync(false, ct);
+
+            // Resolve legacy beatmaps with SetId <= 0 via /api/v2/beatmaps/{diffId}
+            foreach (var diffId in pendingDiffIds)
+            {
+                ct.ThrowIfCancellationRequested();
+                var resolvedSid = await api.TryResolveSetIdByBeatmapIdAsync(diffId, ct);
+                if (resolvedSid is > 0)
+                {
+                    if (!existingCatalogIds.Contains(resolvedSid.Value) &&
+                        !IsFreshlyCachedUnresolvable($"set:{resolvedSid.Value}") &&
+                        queuedSetIds.Add(resolvedSid.Value))
+                    {
+                        resolvedSetQueue.Add(resolvedSid.Value);
+                    }
+                }
+                else
+                {
+                    unresolvable[$"diff:{diffId}"] = new UnresolvableSetRecord
+                    {
+                        Reason = "not_found",
+                        CheckedAtUtc = DateTime.UtcNow.ToString("O")
+                    };
+                    unresolvableDirty = true;
+                    skipped++;
+                }
+
+                await Task.Delay(180, ct);
+            }
+
+            if (resolvedSetQueue.Count > 0)
+            {
+                using var sw = new StreamWriter(catalogPath, append: true, new UTF8Encoding(false));
+                int processed = 0;
+                int total = resolvedSetQueue.Count;
+
+                foreach (var setId in resolvedSetQueue)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    processed++;
+
+                    if (existingCatalogIds.Contains(setId))
+                    {
+                        continue;
+                    }
+
+                    var (entry, reason) = await api.TryGetBeatmapSetAsync(setId, ct);
+                    if (entry is not null)
+                    {
+                        existingCatalogIds.Add(entry.Id);
+                        await sw.WriteLineAsync(JsonSerializer.Serialize(entry, CompactJson));
+                        await sw.FlushAsync(ct);
+                        added++;
+                    }
+                    else
+                    {
+                        unresolvable[$"set:{setId}"] = new UnresolvableSetRecord
+                        {
+                            Reason = reason,
+                            CheckedAtUtc = DateTime.UtcNow.ToString("O")
+                        };
+                        unresolvableDirty = true;
+                        skipped++;
+                        if (skipped % 25 == 0)
+                        {
+                            SaveUnresolvableCache(unresolvablePath, unresolvable);
+                            unresolvableDirty = false;
+                        }
+                    }
+
+                    if (processed % 25 == 0 || processed == total)
+                    {
+                        Console.WriteLine(Loc.T(
+                            $"      Backfill progress: {processed:N0} / {total:N0} (added={added:N0}, unavailable/unranked={skipped:N0})",
+                            $"      補完進捗: {processed:N0} / {total:N0} (追加={added:N0}, 取得不可/対象外={skipped:N0})"));
+                    }
+
+                    if (processed < total)
+                    {
+                        await Task.Delay(180, ct);
+                    }
+                }
+            }
+        }
+        finally
+        {
+            if (unresolvableDirty)
+            {
+                SaveUnresolvableCache(unresolvablePath, unresolvable);
+            }
+        }
+
+        Console.WriteLine(Loc.T(
+            $"      Catalog backfill complete: added {added:N0} set(s), skipped {skipped:N0} unavailable/non-leaderboard item(s).",
+            $"      カタログ補完完了: {added:N0} セットを追加しました（取得不可/対象外: {skipped:N0} 件）。"));
+        return added;
+    }
+
+    private static Dictionary<string, UnresolvableSetRecord> LoadUnresolvableCache(string path)
+    {
+        if (!File.Exists(path))
+        {
+            return new Dictionary<string, UnresolvableSetRecord>(StringComparer.OrdinalIgnoreCase);
+        }
+
+        try
+        {
+            var dict = JsonSerializer.Deserialize<Dictionary<string, UnresolvableSetRecord>>(
+                File.ReadAllText(path, Encoding.UTF8),
+                PrettyJson);
+            return dict is not null
+                ? new Dictionary<string, UnresolvableSetRecord>(dict, StringComparer.OrdinalIgnoreCase)
+                : new Dictionary<string, UnresolvableSetRecord>(StringComparer.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return new Dictionary<string, UnresolvableSetRecord>(StringComparer.OrdinalIgnoreCase);
+        }
+    }
+
+    private static void SaveUnresolvableCache(string path, Dictionary<string, UnresolvableSetRecord> cache)
+    {
+        File.WriteAllText(path, JsonSerializer.Serialize(cache, PrettyJson), new UTF8Encoding(false));
     }
 
     private static void SaveState(string statePath, FetchState state)

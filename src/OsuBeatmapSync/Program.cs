@@ -10,22 +10,24 @@ namespace OsuBeatmapSync;
 public static class Program
 {
     private static readonly string AppVersion =
-        Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.2.0";
+        Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.2.1";
 
     public static async Task<int> Main(string[] args)
     {
         Console.OutputEncoding = Encoding.UTF8;
         Console.InputEncoding = Encoding.UTF8;
 
-        var baseDir = FileUtils.GetAppBaseDirectory();
+        // Extract optional global --lang <auto|en|ja> and --base-dir <dir> flags before dispatching commands
+        var (langOverride, baseDirOverride, remainingArgs) = ExtractGlobalOptions(args);
+        var baseDir = !string.IsNullOrWhiteSpace(baseDirOverride)
+            ? Path.GetFullPath(baseDirOverride.Trim().Trim('"')).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+            : FileUtils.GetAppBaseDirectory();
         var configPath = Path.Combine(baseDir, "config.json");
         var dataDir = Path.Combine(baseDir, "data");
         var downloadsDir = Path.Combine(baseDir, "downloads");
         var backupsDir = Path.Combine(baseDir, "backups");
         var logsDir = Path.Combine(baseDir, "logs");
 
-        // Extract optional global --lang <auto|en|ja> flag before dispatching commands
-        var (langOverride, remainingArgs) = ExtractLangOption(args);
         var initialConfig = AppConfig.Load(configPath);
         Loc.ApplyLanguage(!string.IsNullOrWhiteSpace(langOverride) ? langOverride : initialConfig.Language);
 
@@ -108,6 +110,16 @@ public static class Program
                 bool full = flags.Any(f => f.Equals("--full", StringComparison.OrdinalIgnoreCase));
                 using var api = new OsuApiClient(config.ClientId, config.ClientSecret);
                 await CatalogService.UpdateCatalogAsync(api, dataDir, forceFullRebuild: full, ct);
+                if (config.HasValidOsuPaths(out _))
+                {
+                    await CatalogService.BackfillMissingSetsFromDbAsync(
+                        api,
+                        dataDir,
+                        config.ResolveOsuDbPath(),
+                        config.GetTargetModeInts(),
+                        config.GetTargetStatuses(),
+                        ct);
+                }
                 return 0;
             }
 
@@ -260,6 +272,16 @@ public static class Program
                         EnsureCredentials(config);
                         using var api = new OsuApiClient(config.ClientId, config.ClientSecret);
                         await CatalogService.UpdateCatalogAsync(api, dataDir, forceFullRebuild: full, ct);
+                        if (config.HasValidOsuPaths(out _))
+                        {
+                            await CatalogService.BackfillMissingSetsFromDbAsync(
+                                api,
+                                dataDir,
+                                config.ResolveOsuDbPath(),
+                                config.GetTargetModeInts(),
+                                config.GetTargetStatuses(),
+                                ct);
+                        }
                         ConsoleUi.Success(Loc.T("Catalog update finished.", "カタログの更新が完了しました。"));
                         ConsoleUi.PauseIfInteractive(true);
                         break;
@@ -421,6 +443,13 @@ public static class Program
                 "Step 1/4: Updating Official Beatmap Catalog",
                 "Step 1/4: 公式譜面カタログを更新しています"));
             await CatalogService.UpdateCatalogAsync(api, dataDir, forceFullRebuild: false, ct);
+            await CatalogService.BackfillMissingSetsFromDbAsync(
+                api,
+                dataDir,
+                config.ResolveOsuDbPath(),
+                config.GetTargetModeInts(),
+                config.GetTargetStatuses(),
+                ct);
         }
 
         ConsoleUi.Section(Loc.T(
@@ -668,6 +697,13 @@ public static class Program
                     "Step 1/4: Updating Official Beatmap Catalog (including post-rank updates)",
                     "Step 1/4: 公式譜面カタログを更新しています（事後更新チェック含む）"));
                 await CatalogService.UpdateCatalogAsync(api, dataDir, forceFullRebuild: false, ct);
+                await CatalogService.BackfillMissingSetsFromDbAsync(
+                    api,
+                    dataDir,
+                    config.ResolveOsuDbPath(),
+                    config.GetTargetModeInts(),
+                    config.GetTargetStatuses(),
+                    ct);
             }
         }
 
@@ -867,6 +903,16 @@ public static class Program
         ConsoleUi.Section(Loc.T("Updating Official Beatmap Catalog", "公式譜面カタログを更新しています"));
         using var api = new OsuApiClient(config.ClientId, config.ClientSecret);
         await CatalogService.UpdateCatalogAsync(api, dataDir, forceFullRebuild: false, ct);
+        if (config.HasValidOsuPaths(out _))
+        {
+            await CatalogService.BackfillMissingSetsFromDbAsync(
+                api,
+                dataDir,
+                config.ResolveOsuDbPath(),
+                config.GetTargetModeInts(),
+                config.GetTargetStatuses(),
+                ct);
+        }
     }
 
     private static void RunRestoreInteractive(AppConfig config, string backupsDir)
@@ -1138,7 +1184,14 @@ public static class Program
 
     public static (string? Lang, string[] RemainingArgs) ExtractLangOption(string[] args)
     {
+        var (lang, _, rest) = ExtractGlobalOptions(args);
+        return (lang, rest);
+    }
+
+    public static (string? Lang, string? BaseDir, string[] RemainingArgs) ExtractGlobalOptions(string[] args)
+    {
         string? lang = null;
+        string? baseDir = null;
         var rest = new List<string>(args.Length);
 
         for (int i = 0; i < args.Length; i++)
@@ -1151,13 +1204,21 @@ public static class Program
             {
                 lang = args[i]["--lang=".Length..];
             }
+            else if (args[i].Equals("--base-dir", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+            {
+                baseDir = args[++i];
+            }
+            else if (args[i].StartsWith("--base-dir=", StringComparison.OrdinalIgnoreCase))
+            {
+                baseDir = args[i]["--base-dir=".Length..];
+            }
             else
             {
                 rest.Add(args[i]);
             }
         }
 
-        return (lang, rest.ToArray());
+        return (lang, baseDir, rest.ToArray());
     }
 
     public static int? ParseSyncBatchChoice(string? rawInput, int totalMissing, bool defaultToCancel)
@@ -1243,6 +1304,7 @@ public static class Program
         Console.WriteLine();
         Console.WriteLine(Loc.T("Options:", "オプション:"));
         Console.WriteLine(Loc.T("  --lang <auto|en|ja>  Override display language (default: auto-detect from OS)", "  --lang <auto|en|ja>  表示言語を指定（既定: OS 言語から自動判定）"));
+        Console.WriteLine(Loc.T("  --base-dir <path>    Override base directory for config.json, data/, backups/, downloads/, logs/", "  --base-dir <path>    config.json や data/・backups/ 等の保存先ディレクトリを指定"));
         Console.WriteLine(Loc.T("  --dry-run            (align/update) Preview changes without downloading or modifying files", "  --dry-run            (align/update) ファイルを変更・DLせずに予定件数を確認"));
         Console.WriteLine(Loc.T("  --no-disk-sync       (align) Update osu!.db only; skip updating .osu/folder timestamps on disk", "  --no-disk-sync       (align) osu!.db のみ更新（ディスク日時同期をスキップ）"));
         Console.WriteLine(Loc.T("  --limit N            (sync/update) Process at most N beatmapsets in this run", "  --limit N            (sync/update) 今回の処理上限を N セットに制限"));

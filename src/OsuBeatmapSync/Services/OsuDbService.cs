@@ -314,9 +314,9 @@ public static partial class OsuDbService
             .ToList();
     }
 
-    public static void RestoreBackup(string backupPath, string dbPath, string backupsDir, int retentionCount)
+    public static void RestoreBackup(string backupPath, string dbPath, string backupsDir, int retentionCount, bool skipOsuRunningCheck = false)
     {
-        if (IsOsuRunning())
+        if (!skipOsuRunningCheck && IsOsuRunning())
         {
             throw new InvalidOperationException(Loc.T(
                 "osu! is currently running. Please close osu! before restoring osu!.db.",
@@ -351,9 +351,10 @@ public static partial class OsuDbService
         string backupsDir,
         int backupRetentionCount,
         bool updateDiskTimestamps,
-        bool dryRun = false)
+        bool dryRun = false,
+        bool skipOsuRunningCheck = false)
     {
-        if (!dryRun && IsOsuRunning())
+        if (!dryRun && !skipOsuRunningCheck && IsOsuRunning())
         {
             throw new InvalidOperationException(Loc.T(
                 "osu! is currently running! osu! overwrites osu!.db on exit, so please close osu! before aligning.",

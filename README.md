@@ -91,6 +91,7 @@ OsuBeatmapSync restore             Restore osu!.db from an automatic backup
 
 **Options**:
 - `--lang <auto|en|ja>`: Override display language (default: auto-detect from OS)
+- `--base-dir <path>`: Override base directory for `config.json`, `data/`, `backups/`, `downloads/`, and `logs/`
 - `--dry-run` (`align`, `update`): Preview how many entries/sets would be processed without downloading or modifying files
 - `--no-disk-sync` (`align`): Update `osu!.db` only without changing `.osu`/folder disk timestamps
 - `--limit N` (`sync`, `update`): Process at most `N` beatmapsets in one batch

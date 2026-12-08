@@ -47,6 +47,14 @@ public sealed class BeatmapSetEntry
     [JsonPropertyName("video")]
     public bool Video { get; set; }
 
+    [JsonPropertyName("nsfw")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool Nsfw { get; set; }
+
+    [JsonPropertyName("availability_restricted")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool AvailabilityRestricted { get; set; }
+
     [JsonPropertyName("modes")]
     public List<int> Modes { get; set; } = new();
 
@@ -216,6 +224,18 @@ public sealed class FetchState
 
     [JsonPropertyName("last_updated_check_utc")]
     public string LastUpdatedCheckUtc { get; set; } = "";
+
+    [JsonPropertyName("includes_nsfw")]
+    public bool IncludesNsfw { get; set; }
+}
+
+public sealed class UnresolvableSetRecord
+{
+    [JsonPropertyName("reason")]
+    public string Reason { get; set; } = "";
+
+    [JsonPropertyName("checked_at_utc")]
+    public string CheckedAtUtc { get; set; } = "";
 }
 
 public sealed class DbBeatmapRecord

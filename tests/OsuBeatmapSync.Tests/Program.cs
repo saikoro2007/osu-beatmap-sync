@@ -1,5 +1,6 @@
 using System.IO.Compression;
 using System.Text;
+using System.Text.Json;
 using OsuBeatmapSync.Config;
 using OsuBeatmapSync.Models;
 using OsuBeatmapSync.Services;
@@ -33,6 +34,8 @@ internal static class Program
         RunTest("BeatmapUpdaterService preserves practice diffs, trainer audio, and server-removed diffs during merge", TestLocalPreservationClassificationAndMerge);
         RunTest("BeatmapSetEntry detects post-rank checksum, diff, and last_updated changes", TestBeatmapMetadataChangeDetection);
         RunTest("BeatmapUpdaterService rejects non-direct subdirectory paths for deletion safety", TestDirectSubdirectorySafetyGuard);
+        RunTest("OsuApiClient search URLs include nsfw=true and ParseBeatmapSet extracts nsfw/availability flags", TestNsfwAndAvailabilityParsing);
+        RunTest("CatalogService detects unresolved Ranked/Approved/Loved candidates from osu!.db", TestFindUnresolvedLeaderboardCandidates);
 
         Console.WriteLine($"\nTest Summary: {_passed} passed, {_failed} failed.");
         return _failed == 0 ? 0 : 1;
@@ -252,7 +255,7 @@ internal static class Program
             Assert(OsuDbService.ListBackups(backupsDir).Count == 0, "Dry run must not create backups.");
 
             // 2. Real alignment
-            int patched = OsuDbService.AlignAllInPlace(catalog, dbPath, songsDir, backupsDir, 5, true, dryRun: false);
+            int patched = OsuDbService.AlignAllInPlace(catalog, dbPath, songsDir, backupsDir, 5, true, dryRun: false, skipOsuRunningCheck: true);
             Assert(patched == 2, $"Expected 2 records patched, got {patched}.");
 
             var backups = OsuDbService.ListBackups(backupsDir);
@@ -267,7 +270,7 @@ internal static class Program
                 "Non-catalog unranked beatmap timestamp must remain completely untouched.");
 
             // 3. Restore backup
-            OsuDbService.RestoreBackup(backups[0].FullName, dbPath, backupsDir, 5);
+            OsuDbService.RestoreBackup(backups[0].FullName, dbPath, backupsDir, 5, skipOsuRunningCheck: true);
             var restoredScan = OsuDbService.ScanOsuDb(dbPath);
             Assert(restoredScan.Records[0].LastModTicks == origTicks1, "Restored osu!.db must match original timestamps.");
         }
@@ -445,6 +448,14 @@ internal static class Program
 
         var (lang2, rest2) = OsuBeatmapSync.Program.ExtractLangOption(new[] { "sync", "--lang=en", "--limit", "10" });
         Assert(lang2 == "en" && rest2.SequenceEqual(new[] { "sync", "--limit", "10" }), "--lang=en should be extracted cleanly.");
+
+        var (lang3, baseDir3, rest3) = OsuBeatmapSync.Program.ExtractGlobalOptions(new[] { "--base-dir", @"C:\work\osu", "align", "--lang=ja", "--dry-run" });
+        Assert(lang3 == "ja" && baseDir3 == @"C:\work\osu" && rest3.SequenceEqual(new[] { "align", "--dry-run" }),
+            "--base-dir and --lang should be extracted cleanly together.");
+
+        var (_, baseDir4, rest4) = OsuBeatmapSync.Program.ExtractGlobalOptions(new[] { "analyze", @"--base-dir=D:\osu_data" });
+        Assert(baseDir4 == @"D:\osu_data" && rest4.SequenceEqual(new[] { "analyze" }),
+            "--base-dir=<path> syntax should be extracted cleanly.");
 
         Loc.ApplyLanguage("en");
     }
@@ -701,6 +712,129 @@ internal static class Program
         }
     }
 
+    private static void TestNsfwAndAvailabilityParsing()
+    {
+        var rankedUrl = OsuApiClient.BuildSearchLeaderboardUrl("ranked_desc", null);
+        Assert(rankedUrl.Contains("nsfw=true", StringComparison.Ordinal), "ranked_desc search URL must include nsfw=true.");
+
+        var updatedUrl = OsuApiClient.BuildSearchLeaderboardUrl("updated_desc", "abc123");
+        Assert(updatedUrl.Contains("nsfw=true", StringComparison.Ordinal) && updatedUrl.Contains("cursor_string=abc123", StringComparison.Ordinal),
+            "updated_desc search URL must include nsfw=true and cursor_string.");
+
+        const string dmcaJson = """
+        {
+          "id": 264109,
+          "artist": "CINDERELLA GIRLS!!",
+          "title": "Onegai! Cinderella (M@STER VERSION)",
+          "creator": "Star Stream",
+          "status": "ranked",
+          "ranked_date": "2015-02-05T16:01:22Z",
+          "last_updated": "2015-02-05T15:59:00Z",
+          "video": true,
+          "nsfw": false,
+          "availability": {
+            "download_disabled": false,
+            "more_information": "https://gist.github.com/peppy/b077bcef445c2312b7973c52f67b0ed0/raw"
+          },
+          "beatmaps": [
+            { "id": 603919, "mode_int": 0, "status": "ranked", "checksum": "abc", "version": "Hard" }
+          ]
+        }
+        """;
+        using (var doc = JsonDocument.Parse(dmcaJson))
+        {
+            var entry = OsuApiClient.ParseBeatmapSet(doc.RootElement);
+            Assert(entry is not null, "DMCA set with ranked status must parse.");
+            Assert(entry!.Id == 264109 && entry.RankedDate == "2015-02-05T16:01:22Z", "DMCA set metadata mismatch.");
+            Assert(!entry.Nsfw, "DMCA set should not be marked nsfw.");
+            Assert(entry.AvailabilityRestricted, "Set with availability.more_information must be marked AvailabilityRestricted.");
+        }
+
+        const string explicitJson = """
+        {
+          "id": 1943346,
+          "artist": "KORDHELL",
+          "title": "MURDER PLOT",
+          "creator": "Mapper",
+          "status": "ranked",
+          "ranked_date": "2023-07-18T06:05:35Z",
+          "video": false,
+          "nsfw": true,
+          "availability": {
+            "download_disabled": false,
+            "more_information": null
+          },
+          "beatmaps": [
+            { "id": 4020001, "mode_int": 0, "status": "ranked", "checksum": "def", "version": "Insane" }
+          ]
+        }
+        """;
+        using (var doc = JsonDocument.Parse(explicitJson))
+        {
+            var entry = OsuApiClient.ParseBeatmapSet(doc.RootElement);
+            Assert(entry is not null && entry.Nsfw && !entry.AvailabilityRestricted,
+                "Explicit set must set Nsfw=true and AvailabilityRestricted=false.");
+        }
+    }
+
+    private static void TestFindUnresolvedLeaderboardCandidates()
+    {
+        var tempDir = CreateTempDir();
+        try
+        {
+            var dbPath = Path.Combine(tempDir, "osu!.db");
+            var catalogPath = Path.Combine(tempDir, "catalog.jsonl");
+
+            // Catalog already has set 100 (std) and set 200 (mania)
+            var cat1 = new BeatmapSetEntry { Id = 100, Status = "ranked", RankedDate = "2015-01-01T00:00:00Z", Modes = new() { 0 }, BeatmapIds = new() { 1001 } };
+            var cat2 = new BeatmapSetEntry { Id = 200, Status = "ranked", RankedDate = "2016-01-01T00:00:00Z", Modes = new() { 3 }, BeatmapIds = new() { 2001 } };
+            File.WriteAllLines(catalogPath, new[]
+            {
+                JsonSerializer.Serialize(cat1),
+                JsonSerializer.Serialize(cat2)
+            }, Encoding.UTF8);
+
+            WriteSyntheticOsuDb(dbPath, 20250107, new[]
+            {
+                // Already in catalog -> must NOT be returned
+                new SyntheticBeatmap(100, 1001, "m100", 1000, "100 Known Set", "a.osu", RankedStatus: 4, Mode: 0),
+                // Missing DMCA Ranked std set -> must be returned in CandidateSetIds
+                new SyntheticBeatmap(264109, 603919, "m264", 2000, "264109 Onegai Cinderella", "b.osu", RankedStatus: 4, Mode: 0),
+                // Missing Loved taiko set -> must be returned if taiko+loved targeted
+                new SyntheticBeatmap(300000, 700001, "m300", 3000, "300000 Taiko Loved", "c.osu", RankedStatus: 7, Mode: 1),
+                // Missing Ranked mania set -> must be filtered out when targeting only std+taiko
+                new SyntheticBeatmap(400000, 800001, "m400", 4000, "400000 Mania Only", "d.osu", RankedStatus: 4, Mode: 3),
+                // Graveyard / unsubmitted std set -> must NOT be returned
+                new SyntheticBeatmap(500000, 900001, "m500", 5000, "500000 Graveyard", "e.osu", RankedStatus: 2, Mode: 0),
+                // Legacy Ranked std map with SetId <= 0, valid DiffId -> must appear in CandidateDiffIds
+                new SyntheticBeatmap(-1, 55555, "m555", 6000, "Old Map No Prefix", "f.osu", RankedStatus: 4, Mode: 0),
+                // Ranked std map with SetId <= 0, DiffId <= 0, strict folder prefix -> CandidateSetIds
+                new SyntheticBeatmap(-1, -1, "m666", 7000, "66666 Artist - Song", "g.osu", RankedStatus: 4, Mode: 0),
+                // Ranked std map with false-positive numeric folder name ("19. Artist") -> must NOT be returned
+                new SyntheticBeatmap(-1, -1, "m777", 8000, "19. Artist - Song", "h.osu", RankedStatus: 4, Mode: 0)
+            });
+
+            var targetModes = new HashSet<int> { 0, 1 };
+            var targetStatuses = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "ranked", "approved", "loved" };
+
+            var (setIds, diffIds) = CatalogService.FindUnresolvedLeaderboardCandidates(dbPath, catalogPath, targetModes, targetStatuses);
+            Assert(setIds.SequenceEqual(new[] { 66666, 264109, 300000 }),
+                $"Expected CandidateSetIds [66666, 264109, 300000], got [{string.Join(", ", setIds)}].");
+            Assert(diffIds.SequenceEqual(new[] { 55555 }),
+                $"Expected CandidateDiffIds [55555], got [{string.Join(", ", diffIds)}].");
+
+            // Ranked/Approved only filter should exclude Loved set 300000
+            var rankedOnly = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "ranked", "approved" };
+            var (setIdsRankedOnly, _) = CatalogService.FindUnresolvedLeaderboardCandidates(dbPath, catalogPath, targetModes, rankedOnly);
+            Assert(setIdsRankedOnly.SequenceEqual(new[] { 66666, 264109 }),
+                $"Expected ranked-only CandidateSetIds [66666, 264109], got [{string.Join(", ", setIdsRankedOnly)}].");
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
     private static void WriteZipEntry(ZipArchive za, string name, byte[] data)
     {
         var entry = za.CreateEntry(name, CompressionLevel.NoCompression);
@@ -721,7 +855,9 @@ internal static class Program
         string Md5,
         long LastModTicks,
         string FolderName,
-        string OsuFileName);
+        string OsuFileName,
+        byte RankedStatus = 4,
+        byte Mode = 0);
 
     private static void WriteSyntheticOsuDb(string path, int version, SyntheticBeatmap[] beatmaps, int extraTrailingBytes = 0)
     {
@@ -743,7 +879,7 @@ internal static class Program
                 for (int s = 0; s < 7; s++) WriteOsuString(ebw, "meta");
                 WriteOsuString(ebw, b.Md5);
                 WriteOsuString(ebw, b.OsuFileName);
-                ebw.Write((byte)4); // Ranked
+                ebw.Write(b.RankedStatus);
                 ebw.Write((ushort)100);
                 ebw.Write((ushort)50);
                 ebw.Write((ushort)1);
@@ -786,7 +922,7 @@ internal static class Program
                 ebw.Write((byte)9); ebw.Write((byte)9); ebw.Write((byte)9); ebw.Write((byte)9);
                 ebw.Write((short)0);
                 ebw.Write(0.7f);
-                ebw.Write((byte)0);
+                ebw.Write(b.Mode);
                 WriteOsuString(ebw, "");
                 WriteOsuString(ebw, "");
                 ebw.Write((short)0);

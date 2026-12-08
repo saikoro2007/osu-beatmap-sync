@@ -96,6 +96,7 @@ OsuBeatmapSync restore             バックアップから osu!.db を復元
 
 **主なオプション**:
 - `--lang <auto|en|ja>`：表示言語を指定（既定：`auto`＝OS 言語から自動判定）
+- `--base-dir <path>`：`config.json`・`data/`・`backups/`・`downloads/`・`logs/` の基準フォルダを指定
 - `--dry-run`（`align` / `update`）：ファイルを変更・ダウンロードせずに予定件数だけ確認
 - `--no-disk-sync`（`align`）：`osu!.db` のみ更新し、ディスク上の `.osu` / フォルダの日時は変更しない
 - `--limit N`（`sync` / `update`）：1回の実行で処理する譜面セット数を最大 `N` 件に制限
