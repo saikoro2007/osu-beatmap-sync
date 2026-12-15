@@ -158,7 +158,11 @@ public static partial class OsuDbService
             int diffId = br.ReadInt32();
             int setId = br.ReadInt32();
             br.ReadInt32(); // ThreadId
-            br.ReadByte(); br.ReadByte(); br.ReadByte(); br.ReadByte(); // Grades (std, taiko, ctb, mania)
+            long gradesOffset = fs.Position;
+            byte gradeStd = br.ReadByte();
+            byte gradeTaiko = br.ReadByte();
+            byte gradeCtb = br.ReadByte();
+            byte gradeMania = br.ReadByte();
             br.ReadInt16(); // LocalOffset
             br.ReadSingle(); // StackLeniency
             byte mode = br.ReadByte();
@@ -166,8 +170,10 @@ public static partial class OsuDbService
             ReadOsuString(br); // SongTags
             br.ReadInt16(); // OnlineOffset
             ReadOsuString(br); // Font
-            br.ReadBoolean(); // IsUnplayed
-            br.ReadInt64(); // LastPlayed
+            long isUnplayedOffset = fs.Position;
+            bool isUnplayed = br.ReadBoolean(); // IsUnplayed
+            long lastPlayedOffset = fs.Position;
+            long lastPlayedTicks = br.ReadInt64(); // LastPlayed
             br.ReadBoolean(); // IsOsz2
             string folderName = ReadOsuString(br);
             br.ReadInt64(); // LastCheckedAgainstRepo
@@ -191,6 +197,15 @@ public static partial class OsuDbService
                 Mode = mode,
                 LastModTicksOffset = ticksOffset,
                 LastModTicks = lastModTicks,
+                GradesOffset = gradesOffset,
+                GradeStd = gradeStd,
+                GradeTaiko = gradeTaiko,
+                GradeCtb = gradeCtb,
+                GradeMania = gradeMania,
+                IsUnplayedOffset = isUnplayedOffset,
+                IsUnplayed = isUnplayed,
+                LastPlayedOffset = lastPlayedOffset,
+                LastPlayedTicks = lastPlayedTicks,
                 FolderName = folderName,
                 OsuFileName = osuFile,
                 ResolvedSetId = resolvedSetId
@@ -448,6 +463,478 @@ public static partial class OsuDbService
         }
 
         return toPatch.Count;
+    }
+
+    private readonly record struct UnplayedPatchItem(
+        DbBeatmapRecord Record,
+        bool FixUnplayed,
+        bool FixLastPlayed,
+        long NewLastPlayedTicks,
+        bool FixGradeStd,
+        byte NewGradeStd,
+        bool FixGradeTaiko,
+        byte NewGradeTaiko,
+        bool FixGradeCtb,
+        byte NewGradeCtb,
+        bool FixGradeMania,
+        byte NewGradeMania);
+
+    private static (HashSet<string> PlayerSet, List<string> SortedPlayers) ResolveTargetPlayers(
+        OsuDbScanResult scan,
+        IReadOnlyCollection<string>? playerNamesOverride)
+    {
+        var targetPlayers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (playerNamesOverride is not null)
+        {
+            foreach (var name in playerNamesOverride)
+            {
+                var trimmed = (name ?? "").Trim();
+                if (!string.IsNullOrEmpty(trimmed))
+                {
+                    targetPlayers.Add(trimmed);
+                }
+            }
+        }
+
+        if (targetPlayers.Count == 0 && !string.IsNullOrWhiteSpace(scan.PlayerName))
+        {
+            targetPlayers.Add(scan.PlayerName.Trim());
+        }
+
+        if (targetPlayers.Count == 0)
+        {
+            throw new InvalidOperationException(Loc.T(
+                "Could not determine your osu! player name from osu!.db. Please log in to osu! once or specify --player <username>.",
+                "osu!.db からプレイヤー名を取得できませんでした。一度 osu! にログインするか、--player <ユーザー名> を指定してください。"));
+        }
+
+        return (targetPlayers, targetPlayers.OrderBy(p => p, StringComparer.OrdinalIgnoreCase).ToList());
+    }
+
+    public static UnplayedFixResult FixUnplayedFromScoresInPlace(
+        string dbPath,
+        string scoresDbPath,
+        string backupsDir,
+        int backupRetentionCount,
+        IReadOnlyCollection<string>? playerNamesOverride = null,
+        bool dryRun = false,
+        bool skipOsuRunningCheck = false)
+    {
+        if (!dryRun && !skipOsuRunningCheck && IsOsuRunning())
+        {
+            throw new InvalidOperationException(Loc.T(
+                "osu! is currently running! osu! overwrites osu!.db on exit, so please close osu! before repairing osu!.db.",
+                "osu! が起動中です！osu! 終了時に osu!.db が上書きされてしまうため、先に osu! を終了してから実行してください。"));
+        }
+
+        if (!File.Exists(scoresDbPath))
+        {
+            throw new FileNotFoundException(Loc.T(
+                $"scores.db was not found at: {scoresDbPath}",
+                $"scores.db が見つかりませんでした: {scoresDbPath}"));
+        }
+
+        Console.WriteLine(Loc.T(
+            "[1/4] Scanning and verifying osu!.db integrity...",
+            "[1/4] osu!.db をスキャンし整合性を検証しています..."));
+        var scan = ScanOsuDb(dbPath);
+        Console.WriteLine(Loc.T(
+            $"      osu!.db version: {scan.Version}, player: {(string.IsNullOrWhiteSpace(scan.PlayerName) ? "(none)" : scan.PlayerName)}, beatmaps: {scan.Records.Count:N0} (integrity verified OK)",
+            $"      osu!.db バージョン: {scan.Version}, プレイヤー: {(string.IsNullOrWhiteSpace(scan.PlayerName) ? "(未設定)" : scan.PlayerName)}, 登録譜面数: {scan.Records.Count:N0} (整合性チェック OK)"));
+
+        var (targetPlayers, targetPlayerList) = ResolveTargetPlayers(scan, playerNamesOverride);
+
+        Console.WriteLine(Loc.T(
+            $"[2/4] Scanning scores.db for player(s): {string.Join(", ", targetPlayerList)}...",
+            $"[2/4] scores.db をスキャンしています（対象プレイヤー: {string.Join(", ", targetPlayerList)}）..."));
+        var scoresScan = ScoresDbService.ScanScoresDb(scoresDbPath, targetPlayers);
+        Console.WriteLine(Loc.T(
+            $"      scores.db version: {scoresScan.Version}, total scores: {scoresScan.TotalScores:N0}, matched: {scoresScan.MatchedScores:N0} ({scoresScan.SummariesByMd5.Count:N0} beatmaps), skipped other players: {scoresScan.SkippedOtherPlayerScores:N0}",
+            $"      scores.db バージョン: {scoresScan.Version}, 総スコア数: {scoresScan.TotalScores:N0}, 本人スコア: {scoresScan.MatchedScores:N0} ({scoresScan.SummariesByMd5.Count:N0} 譜面), 他プレイヤー除外: {scoresScan.SkippedOtherPlayerScores:N0}"));
+
+        if (scoresScan.SkippedOtherPlayerScores > 0 && (playerNamesOverride is null || playerNamesOverride.Count == 0))
+        {
+            Console.WriteLine(Loc.T(
+                "      Tip: If you changed your osu! username in the past, you can include old name(s) via '--player OldName,NewName'.",
+                "      ヒント: 過去に osu! のユーザー名を変更した場合は '--player 旧名前,新名前' で過去の名前も一緒に指定できます。"));
+        }
+
+        var patches = new List<UnplayedPatchItem>();
+        int unplayedFixed = 0;
+        int unplayedFixedFromScoresDb = 0;
+        int unplayedFixedFromExistingGrade = 0;
+        int lastPlayedUpdated = 0;
+        int gradesRestored = 0;
+
+        foreach (var r in scan.Records)
+        {
+            BeatmapScoreSummary? summary = null;
+            bool hasScoreSummary = !string.IsNullOrEmpty(r.Md5Hash) &&
+                                   scoresScan.SummariesByMd5.TryGetValue(r.Md5Hash, out summary);
+            bool hasExistingGrade = r.HasAnyPassingGrade();
+
+            if (!hasScoreSummary && !hasExistingGrade)
+            {
+                continue;
+            }
+
+            bool fixUnplayed = r.IsUnplayed;
+            bool fixLastPlayed = hasScoreSummary &&
+                                 summary!.LatestTimestampTicks > 0 &&
+                                 summary.LatestTimestampTicks > r.LastPlayedTicks;
+            long newLastPlayed = fixLastPlayed ? summary!.LatestTimestampTicks : r.LastPlayedTicks;
+
+            bool fixGradeStd = hasScoreSummary && ScoresDbService.IsBetterGrade(summary!.GradeStd, r.GradeStd);
+            bool fixGradeTaiko = hasScoreSummary && ScoresDbService.IsBetterGrade(summary!.GradeTaiko, r.GradeTaiko);
+            bool fixGradeCtb = hasScoreSummary && ScoresDbService.IsBetterGrade(summary!.GradeCtb, r.GradeCtb);
+            bool fixGradeMania = hasScoreSummary && ScoresDbService.IsBetterGrade(summary!.GradeMania, r.GradeMania);
+
+            if (!fixUnplayed && !fixLastPlayed && !fixGradeStd && !fixGradeTaiko && !fixGradeCtb && !fixGradeMania)
+            {
+                continue;
+            }
+
+            if (fixUnplayed)
+            {
+                unplayedFixed++;
+                if (hasScoreSummary) unplayedFixedFromScoresDb++;
+                else unplayedFixedFromExistingGrade++;
+            }
+
+            if (fixLastPlayed) lastPlayedUpdated++;
+            if (fixGradeStd) gradesRestored++;
+            if (fixGradeTaiko) gradesRestored++;
+            if (fixGradeCtb) gradesRestored++;
+            if (fixGradeMania) gradesRestored++;
+
+            patches.Add(new UnplayedPatchItem(
+                r,
+                fixUnplayed,
+                fixLastPlayed,
+                newLastPlayed,
+                fixGradeStd,
+                hasScoreSummary ? summary!.GradeStd : r.GradeStd,
+                fixGradeTaiko,
+                hasScoreSummary ? summary!.GradeTaiko : r.GradeTaiko,
+                fixGradeCtb,
+                hasScoreSummary ? summary!.GradeCtb : r.GradeCtb,
+                fixGradeMania,
+                hasScoreSummary ? summary!.GradeMania : r.GradeMania));
+        }
+
+        Console.WriteLine(Loc.T(
+            $"      Beatmaps needing repair: {patches.Count:N0} (Unplayed -> Played: {unplayedFixed:N0} [scores.db: {unplayedFixedFromScoresDb:N0}, existing osu!.db grade: {unplayedFixedFromExistingGrade:N0}], LastPlayed: {lastPlayedUpdated:N0}, Grades: {gradesRestored:N0})",
+            $"      修復が必要な譜面数: {patches.Count:N0} 件（未プレイ→プレイ済み: {unplayedFixed:N0} [scores.db 由来: {unplayedFixedFromScoresDb:N0}, osu!.db 既存ランク由来: {unplayedFixedFromExistingGrade:N0}] / 最終プレイ日時: {lastPlayedUpdated:N0} / ランク表示: {gradesRestored:N0}）"));
+
+        if (patches.Count == 0)
+        {
+            Console.WriteLine(Loc.T(
+                "      All beatmaps with scores or grades already have up-to-date played status, LastPlayed, and grades!",
+                "      スコアまたはランク記録が存在する譜面は、すでにプレイ済み状態・最終プレイ日時・ランク表示がすべて最新です！"));
+            return new UnplayedFixResult
+            {
+                TotalDbRecords = scan.Records.Count,
+                TotalScoresScanned = scoresScan.TotalScores,
+                MatchedPlayerScores = scoresScan.MatchedScores,
+                SkippedOtherPlayerScores = scoresScan.SkippedOtherPlayerScores,
+                MatchedBeatmapHashes = scoresScan.SummariesByMd5.Count,
+                BeatmapsUpdated = 0,
+                UnplayedFixedCount = 0,
+                UnplayedFixedFromScoresDbCount = 0,
+                UnplayedFixedFromExistingGradeCount = 0,
+                LastPlayedUpdatedCount = 0,
+                GradesRestoredCount = 0,
+                BackupPath = null,
+                TargetPlayerNames = targetPlayerList
+            };
+        }
+
+        if (dryRun)
+        {
+            Console.WriteLine(Loc.T(
+                $"      [Dry Run] Would repair {patches.Count:N0} beatmap(s) in osu!.db. No files were modified.",
+                $"      [Dry Run] osu!.db 内の {patches.Count:N0} 件を修復予定です（ファイルは変更していません）。"));
+            return new UnplayedFixResult
+            {
+                TotalDbRecords = scan.Records.Count,
+                TotalScoresScanned = scoresScan.TotalScores,
+                MatchedPlayerScores = scoresScan.MatchedScores,
+                SkippedOtherPlayerScores = scoresScan.SkippedOtherPlayerScores,
+                MatchedBeatmapHashes = scoresScan.SummariesByMd5.Count,
+                BeatmapsUpdated = patches.Count,
+                UnplayedFixedCount = unplayedFixed,
+                UnplayedFixedFromScoresDbCount = unplayedFixedFromScoresDb,
+                UnplayedFixedFromExistingGradeCount = unplayedFixedFromExistingGrade,
+                LastPlayedUpdatedCount = lastPlayedUpdated,
+                GradesRestoredCount = gradesRestored,
+                BackupPath = null,
+                TargetPlayerNames = targetPlayerList
+            };
+        }
+
+        Console.WriteLine(Loc.T(
+            "[3/4] Creating automatic backup of osu!.db...",
+            "[3/4] osu!.db の自動バックアップを作成しています..."));
+        var backupPath = CreateBackup(dbPath, backupsDir, backupRetentionCount);
+        Console.WriteLine(Loc.T(
+            $"      Backup created: {backupPath}",
+            $"      バックアップ保存先: {backupPath}"));
+
+        long originalLen = new FileInfo(dbPath).Length;
+        Console.WriteLine(Loc.T(
+            $"[4/4] Patching {patches.Count:N0} beatmap record(s) in-place in osu!.db...",
+            $"[4/4] osu!.db 内の {patches.Count:N0} 件の譜面レコードを修復しています..."));
+        using (var fs = new FileStream(dbPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None, 65536))
+        using (var bw = new BinaryWriter(fs))
+        {
+            foreach (var p in patches)
+            {
+                if (p.FixGradeStd)
+                {
+                    fs.Position = p.Record.GradesOffset;
+                    bw.Write(p.NewGradeStd);
+                }
+
+                if (p.FixGradeTaiko)
+                {
+                    fs.Position = p.Record.GradesOffset + 1;
+                    bw.Write(p.NewGradeTaiko);
+                }
+
+                if (p.FixGradeCtb)
+                {
+                    fs.Position = p.Record.GradesOffset + 2;
+                    bw.Write(p.NewGradeCtb);
+                }
+
+                if (p.FixGradeMania)
+                {
+                    fs.Position = p.Record.GradesOffset + 3;
+                    bw.Write(p.NewGradeMania);
+                }
+
+                if (p.FixUnplayed)
+                {
+                    fs.Position = p.Record.IsUnplayedOffset;
+                    bw.Write(false);
+                }
+
+                if (p.FixLastPlayed)
+                {
+                    fs.Position = p.Record.LastPlayedOffset;
+                    bw.Write(p.NewLastPlayedTicks);
+                }
+            }
+
+            bw.Flush();
+        }
+
+        long afterLen = new FileInfo(dbPath).Length;
+        if (originalLen != afterLen)
+        {
+            throw new IOException($"Unexpected osu!.db file size change after patching ({originalLen} -> {afterLen} bytes).");
+        }
+
+        Console.WriteLine(Loc.T(
+            $"      Successfully repaired osu!.db in-place (size verified: {afterLen:N0} bytes).",
+            $"      osu!.db の修復が完了しました (ファイルサイズ検証 OK: {afterLen:N0} バイト)。"));
+
+        return new UnplayedFixResult
+        {
+            TotalDbRecords = scan.Records.Count,
+            TotalScoresScanned = scoresScan.TotalScores,
+            MatchedPlayerScores = scoresScan.MatchedScores,
+            SkippedOtherPlayerScores = scoresScan.SkippedOtherPlayerScores,
+            MatchedBeatmapHashes = scoresScan.SummariesByMd5.Count,
+            BeatmapsUpdated = patches.Count,
+            UnplayedFixedCount = unplayedFixed,
+            UnplayedFixedFromScoresDbCount = unplayedFixedFromScoresDb,
+            UnplayedFixedFromExistingGradeCount = unplayedFixedFromExistingGrade,
+            LastPlayedUpdatedCount = lastPlayedUpdated,
+            GradesRestoredCount = gradesRestored,
+            BackupPath = backupPath,
+            TargetPlayerNames = targetPlayerList
+        };
+    }
+
+    public static ResetUnscoredResult ResetUnscoredPlayedInPlace(
+        string dbPath,
+        string scoresDbPath,
+        string backupsDir,
+        int backupRetentionCount,
+        IReadOnlyCollection<string>? playerNamesOverride = null,
+        bool dryRun = false,
+        bool skipOsuRunningCheck = false,
+        Func<int, bool>? confirmCallback = null)
+    {
+        if (!dryRun && !skipOsuRunningCheck && IsOsuRunning())
+        {
+            throw new InvalidOperationException(Loc.T(
+                "osu! is currently running! osu! overwrites osu!.db on exit, so please close osu! before modifying osu!.db.",
+                "osu! が起動中です！osu! 終了時に osu!.db が上書きされてしまうため、先に osu! を終了してから実行してください。"));
+        }
+
+        if (!File.Exists(scoresDbPath))
+        {
+            throw new FileNotFoundException(Loc.T(
+                $"scores.db was not found at: {scoresDbPath}",
+                $"scores.db が見つかりませんでした: {scoresDbPath}"));
+        }
+
+        Console.WriteLine(Loc.T(
+            "[1/4] Scanning and verifying osu!.db integrity...",
+            "[1/4] osu!.db をスキャンし整合性を検証しています..."));
+        var scan = ScanOsuDb(dbPath);
+        Console.WriteLine(Loc.T(
+            $"      osu!.db version: {scan.Version}, player: {(string.IsNullOrWhiteSpace(scan.PlayerName) ? "(none)" : scan.PlayerName)}, beatmaps: {scan.Records.Count:N0} (integrity verified OK)",
+            $"      osu!.db バージョン: {scan.Version}, プレイヤー: {(string.IsNullOrWhiteSpace(scan.PlayerName) ? "(未設定)" : scan.PlayerName)}, 登録譜面数: {scan.Records.Count:N0} (整合性チェック OK)"));
+
+        var (targetPlayers, targetPlayerList) = ResolveTargetPlayers(scan, playerNamesOverride);
+
+        Console.WriteLine(Loc.T(
+            $"[2/4] Scanning scores.db for player(s): {string.Join(", ", targetPlayerList)}...",
+            $"[2/4] scores.db をスキャンしています（対象プレイヤー: {string.Join(", ", targetPlayerList)}）..."));
+        var scoresScan = ScoresDbService.ScanScoresDb(scoresDbPath, targetPlayers);
+        Console.WriteLine(Loc.T(
+            $"      scores.db version: {scoresScan.Version}, matched scores: {scoresScan.MatchedScores:N0} ({scoresScan.SummariesByMd5.Count:N0} beatmaps)",
+            $"      scores.db バージョン: {scoresScan.Version}, 本人スコア: {scoresScan.MatchedScores:N0} ({scoresScan.SummariesByMd5.Count:N0} 譜面)"));
+
+        int totalPlayed = 0;
+        var toReset = new List<DbBeatmapRecord>();
+        int lastPlayedToClear = 0;
+
+        foreach (var r in scan.Records)
+        {
+            if (r.IsUnplayed)
+            {
+                continue;
+            }
+
+            totalPlayed++;
+
+            // Keep orange if the beatmap has any passing grade in osu!.db OR any local score by this player in scores.db
+            if (r.HasAnyPassingGrade())
+            {
+                continue;
+            }
+
+            if (!string.IsNullOrEmpty(r.Md5Hash) && scoresScan.SummariesByMd5.ContainsKey(r.Md5Hash))
+            {
+                continue;
+            }
+
+            toReset.Add(r);
+            if (r.LastPlayedTicks != 0)
+            {
+                lastPlayedToClear++;
+            }
+        }
+
+        Console.WriteLine(Loc.T(
+            $"      Played (orange) beatmaps: {totalPlayed:N0} | Without local score or grade (reset candidates): {toReset.Count:N0}",
+            $"      プレイ済み（オレンジ）譜面数: {totalPlayed:N0} 件 | スコア・ランク記録なし（ピンクに戻す対象）: {toReset.Count:N0} 件"));
+
+        if (toReset.Count == 0)
+        {
+            Console.WriteLine(Loc.T(
+                "      No played (orange) beatmaps without scores or grades were found!",
+                "      スコア・ランク記録がないのにオレンジ表示になっている譜面は見つかりませんでした！"));
+            return new ResetUnscoredResult
+            {
+                TotalDbRecords = scan.Records.Count,
+                TotalPlayedRecords = totalPlayed,
+                MatchedPlayerScores = scoresScan.MatchedScores,
+                BeatmapsReset = 0,
+                LastPlayedClearedCount = 0,
+                BackupPath = null,
+                TargetPlayerNames = targetPlayerList
+            };
+        }
+
+        if (dryRun)
+        {
+            Console.WriteLine(Loc.T(
+                $"      [Dry Run] Would reset {toReset.Count:N0} beatmap(s) back to unplayed (pink) in osu!.db. No files were modified.",
+                $"      [Dry Run] osu!.db 内の {toReset.Count:N0} 件を未プレイ（ピンク）に戻す予定です（ファイルは変更していません）。"));
+            return new ResetUnscoredResult
+            {
+                TotalDbRecords = scan.Records.Count,
+                TotalPlayedRecords = totalPlayed,
+                MatchedPlayerScores = scoresScan.MatchedScores,
+                BeatmapsReset = toReset.Count,
+                LastPlayedClearedCount = lastPlayedToClear,
+                BackupPath = null,
+                TargetPlayerNames = targetPlayerList
+            };
+        }
+
+        if (confirmCallback is not null && !confirmCallback(toReset.Count))
+        {
+            Console.WriteLine(Loc.T(
+                "      Reset cancelled by user. No files were modified.",
+                "      リセットをキャンセルしました（ファイルは変更していません）。"));
+            return new ResetUnscoredResult
+            {
+                TotalDbRecords = scan.Records.Count,
+                TotalPlayedRecords = totalPlayed,
+                MatchedPlayerScores = scoresScan.MatchedScores,
+                BeatmapsReset = 0,
+                LastPlayedClearedCount = 0,
+                BackupPath = null,
+                TargetPlayerNames = targetPlayerList
+            };
+        }
+
+        Console.WriteLine(Loc.T(
+            "[3/4] Creating automatic backup of osu!.db...",
+            "[3/4] osu!.db の自動バックアップを作成しています..."));
+        var backupPath = CreateBackup(dbPath, backupsDir, backupRetentionCount);
+        Console.WriteLine(Loc.T(
+            $"      Backup created: {backupPath}",
+            $"      バックアップ保存先: {backupPath}"));
+
+        long originalLen = new FileInfo(dbPath).Length;
+        Console.WriteLine(Loc.T(
+            $"[4/4] Resetting {toReset.Count:N0} unscored beatmap(s) to unplayed (pink) in-place in osu!.db...",
+            $"[4/4] osu!.db 内の {toReset.Count:N0} 件を未プレイ（ピンク）状態に戻しています..."));
+        using (var fs = new FileStream(dbPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None, 65536))
+        using (var bw = new BinaryWriter(fs))
+        {
+            foreach (var r in toReset)
+            {
+                fs.Position = r.IsUnplayedOffset;
+                bw.Write(true);
+
+                if (r.LastPlayedTicks != 0)
+                {
+                    fs.Position = r.LastPlayedOffset;
+                    bw.Write(0L);
+                }
+            }
+
+            bw.Flush();
+        }
+
+        long afterLen = new FileInfo(dbPath).Length;
+        if (originalLen != afterLen)
+        {
+            throw new IOException($"Unexpected osu!.db file size change after patching ({originalLen} -> {afterLen} bytes).");
+        }
+
+        Console.WriteLine(Loc.T(
+            $"      Successfully reset {toReset.Count:N0} beatmap(s) to unplayed in-place (size verified: {afterLen:N0} bytes).",
+            $"      osu!.db のリセットが完了しました（{toReset.Count:N0} 件 / ファイルサイズ検証 OK: {afterLen:N0} バイト）。"));
+
+        return new ResetUnscoredResult
+        {
+            TotalDbRecords = scan.Records.Count,
+            TotalPlayedRecords = totalPlayed,
+            MatchedPlayerScores = scoresScan.MatchedScores,
+            BeatmapsReset = toReset.Count,
+            LastPlayedClearedCount = lastPlayedToClear,
+            BackupPath = backupPath,
+            TargetPlayerNames = targetPlayerList
+        };
     }
 
     public static (HashSet<int> SetIds, Dictionary<int, int> DiffToSet, Dictionary<string, int> Md5ToSet)

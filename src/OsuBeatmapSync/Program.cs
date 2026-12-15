@@ -10,7 +10,7 @@ namespace OsuBeatmapSync;
 public static class Program
 {
     private static readonly string AppVersion =
-        Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.2.1";
+        Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.3.0";
 
     public static async Task<int> Main(string[] args)
     {
@@ -162,6 +162,25 @@ public static class Program
                 return 0;
             }
 
+            case "fix-unplayed":
+            {
+                var config = LoadAndValidateConfig(configPath, requireOsuPaths: true, requireCredentials: false);
+                bool dryRun = flags.Any(f => f.Equals("--dry-run", StringComparison.OrdinalIgnoreCase));
+                var playerOverrides = ParseStringListOption(flags, "--player");
+                RunFixUnplayed(config, backupsDir, dryRun, playerOverrides, isInteractive: false);
+                return 0;
+            }
+
+            case "reset-unscored":
+            {
+                var config = LoadAndValidateConfig(configPath, requireOsuPaths: true, requireCredentials: false);
+                bool dryRun = flags.Any(f => f.Equals("--dry-run", StringComparison.OrdinalIgnoreCase));
+                bool autoYes = flags.Any(f => f.Equals("--yes", StringComparison.OrdinalIgnoreCase) || f.Equals("-y", StringComparison.OrdinalIgnoreCase));
+                var playerOverrides = ParseStringListOption(flags, "--player");
+                RunResetUnscored(config, backupsDir, dryRun, playerOverrides, isInteractive: !autoYes);
+                return 0;
+            }
+
             case "restore":
             {
                 var config = LoadAndValidateConfig(configPath, requireOsuPaths: false, requireCredentials: false);
@@ -216,18 +235,20 @@ public static class Program
             if (File.Exists(dbPathInfo) && new FileInfo(dbPathInfo).Length < 1024)
             {
                 ConsoleUi.Warn(Loc.T(
-                    "  [Warning] osu!.db is unusually small (< 1 KB). Check [7] Settings if your osu! is installed elsewhere!",
-                    "  [警告] osu!.db が極端に小さい (< 1 KB) です。別フォルダに osu! がある場合は [7] 設定を確認してください！"));
+                    "  [Warning] osu!.db is unusually small (< 1 KB). Check [9] Settings if your osu! is installed elsewhere!",
+                    "  [警告] osu!.db が極端に小さい (< 1 KB) です。別フォルダに osu! がある場合は [9] 設定を確認してください！"));
             }
 
             Console.WriteLine("----------------------------------------------------------");
             Console.WriteLine(Loc.T("  [1] Align beatmap order (Date Added -> Ranked Date)", "  [1] 並び順を整列する（Date Added → 公式 Ranked 日時順）"));
             Console.WriteLine(Loc.T("  [2] Download missing / new beatmaps", "  [2] 未所持・新着譜面をダウンロードする"));
             Console.WriteLine(Loc.T("  [3] Update outdated owned beatmaps (keeps local/practice diffs)", "  [3] 更新がある所持譜面を最新にする（自作・練習用差分は保護）"));
-            Console.WriteLine(Loc.T("  [4] Analyze library status (owned / missing / outdated / out-of-order)", "  [4] 所持状況を確認する（所持数・未所持数・更新あり・順序ズレ）"));
-            Console.WriteLine(Loc.T("  [5] Update / rebuild beatmap catalog", "  [5] 公式譜面カタログを更新・再構築する"));
-            Console.WriteLine(Loc.T("  [6] Restore osu!.db from backup", "  [6] バックアップから osu!.db を復元する"));
-            Console.WriteLine(Loc.T("  [7] Settings / Re-run setup wizard", "  [7] 設定を変更する（セットアップ再実行）"));
+            Console.WriteLine(Loc.T("  [4] Fix unplayed (pink) status & grades (scores.db + existing grades)", "  [4] プレイ済み譜面の未プレイ(ピンク)表示・ランクを修復する（scores.db＋既存ランク）"));
+            Console.WriteLine(Loc.T("  [5] Reset unscored played (orange) beatmaps back to unplayed (pink)", "  [5] スコア・ランクがないオレンジ譜面を未プレイ(ピンク)に戻す"));
+            Console.WriteLine(Loc.T("  [6] Analyze library status (owned / missing / outdated / out-of-order)", "  [6] 所持状況を確認する（所持数・未所持数・更新あり・順序ズレ）"));
+            Console.WriteLine(Loc.T("  [7] Update / rebuild beatmap catalog", "  [7] 公式譜面カタログを更新・再構築する"));
+            Console.WriteLine(Loc.T("  [8] Restore osu!.db from backup", "  [8] バックアップから osu!.db を復元する"));
+            Console.WriteLine(Loc.T("  [9] Settings / Re-run setup wizard", "  [9] 設定を変更する（セットアップ再実行）"));
             Console.WriteLine(Loc.T("  [0] Exit", "  [0] 終了"));
             Console.WriteLine();
             Console.Write(Loc.T("Select an option: ", "番号を選択してください: "));
@@ -258,11 +279,21 @@ public static class Program
                         break;
 
                     case "4":
-                        await RunAnalyzeAsync(config, dataDir, skipCatalog: false, ct);
+                        RunFixUnplayed(config, backupsDir, dryRun: false, playerOverrides: null, isInteractive: true);
                         ConsoleUi.PauseIfInteractive(true);
                         break;
 
                     case "5":
+                        RunResetUnscored(config, backupsDir, dryRun: false, playerOverrides: null, isInteractive: true);
+                        ConsoleUi.PauseIfInteractive(true);
+                        break;
+
+                    case "6":
+                        await RunAnalyzeAsync(config, dataDir, skipCatalog: false, ct);
+                        ConsoleUi.PauseIfInteractive(true);
+                        break;
+
+                    case "7":
                     {
                         bool full = ConsoleUi.PromptYesNo(
                             Loc.T(
@@ -287,12 +318,12 @@ public static class Program
                         break;
                     }
 
-                    case "6":
+                    case "8":
                         RunRestoreInteractive(config, backupsDir);
                         ConsoleUi.PauseIfInteractive(true);
                         break;
 
-                    case "7":
+                    case "9":
                         RunSetupWizard(config, configPath);
                         ConsoleUi.PauseIfInteractive(true);
                         break;
@@ -304,8 +335,8 @@ public static class Program
 
                     default:
                         ConsoleUi.Warn(Loc.T(
-                            "Invalid choice. Please enter a number from 0 to 7.",
-                            "無効な入力です。0〜7 の番号を入力してください。"));
+                            "Invalid choice. Please enter a number from 0 to 9.",
+                            "無効な入力です。0〜9 の番号を入力してください。"));
                         break;
                 }
             }
@@ -365,6 +396,228 @@ public static class Program
                 : Loc.T(
                     "\nDone! Your library is already aligned in chronological Ranked order.",
                     "\n完了しました！すべての対象譜面はすでに正確な Ranked 日時順に整列されています。"));
+        }
+    }
+
+    private static (bool Cancelled, IReadOnlyCollection<string>? Players) ResolveInteractivePlayerOverride(
+        string dbPath,
+        string scoresDbPath,
+        IReadOnlyCollection<string>? playerOverrides,
+        bool allowPrompt)
+    {
+        if (!allowPrompt || (playerOverrides is not null && playerOverrides.Count > 0) || !File.Exists(scoresDbPath))
+        {
+            return (false, playerOverrides);
+        }
+
+        var quickScan = OsuDbService.ScanOsuDb(dbPath);
+        var currentPlayer = (quickScan.PlayerName ?? "").Trim();
+        var scoreCounts = ScoresDbService.ScanScoresDb(scoresDbPath, allowedPlayerNames: null).ScoreCountsByPlayer;
+
+        var otherPlayers = scoreCounts
+            .Where(kv => string.IsNullOrEmpty(currentPlayer) ||
+                         !kv.Key.Equals(currentPlayer, StringComparison.OrdinalIgnoreCase))
+            .OrderByDescending(kv => kv.Value)
+            .ThenBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        // If we have a logged-in player and NO other player names exist in scores.db, proceed without prompting.
+        if (!string.IsNullOrEmpty(currentPlayer) && otherPlayers.Count == 0)
+        {
+            return (false, playerOverrides);
+        }
+
+        const int maxDisplayed = 10;
+        var indexedPlayers = new List<string>();
+        var allPlayerNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        if (!string.IsNullOrEmpty(currentPlayer))
+        {
+            indexedPlayers.Add(currentPlayer);
+            allPlayerNames.Add(currentPlayer);
+            ConsoleUi.Info(Loc.T(
+                $"Found scores from other player name(s) in scores.db besides '{currentPlayer}':",
+                $"scores.db 内に現在のプレイヤー ({currentPlayer}) 以外のスコアが見つかりました:"));
+
+            int currentCount = scoreCounts
+                .Where(kv => kv.Key.Equals(currentPlayer, StringComparison.OrdinalIgnoreCase))
+                .Sum(kv => kv.Value);
+            Console.WriteLine(Loc.T(
+                $"  [1] {currentPlayer} ({currentCount:N0} scores) [Current player]",
+                $"  [1] {currentPlayer} ({currentCount:N0} scores) [現在のプレイヤー]"));
+        }
+        else
+        {
+            ConsoleUi.Warn(Loc.T(
+                "osu!.db does not contain a logged-in player name.",
+                "osu!.db にログイン済みプレイヤー名が記録されていません。"));
+            if (otherPlayers.Count > 0)
+            {
+                Console.WriteLine(Loc.T(
+                    "Player name(s) found in scores.db:",
+                    "scores.db 内で見つかったプレイヤー名:"));
+            }
+        }
+
+        foreach (var kv in otherPlayers)
+        {
+            allPlayerNames.Add(kv.Key);
+            if (indexedPlayers.Count < maxDisplayed)
+            {
+                indexedPlayers.Add(kv.Key);
+                Console.WriteLine($"  [{indexedPlayers.Count}] {kv.Key} ({kv.Value:N0} scores)");
+            }
+        }
+
+        int hiddenCount = otherPlayers.Count - (indexedPlayers.Count - (string.IsNullOrEmpty(currentPlayer) ? 0 : 1));
+        if (hiddenCount > 0)
+        {
+            Console.WriteLine(Loc.T(
+                $"  ... and {hiddenCount:N0} more player name(s)",
+                $"  ... 他 {hiddenCount:N0} 件のプレイヤー名"));
+        }
+
+        var defaultPlayers = !string.IsNullOrEmpty(currentPlayer)
+            ? new List<string> { currentPlayer }
+            : (indexedPlayers.Count > 0 ? new List<string> { indexedPlayers[0] } : new List<string>());
+        var defaultDisplay = defaultPlayers.Count > 0 ? "1" : "";
+
+        while (true)
+        {
+            var promptLabel = !string.IsNullOrEmpty(currentPlayer)
+                ? Loc.T(
+                    $"Select player(s) to include (Enter = {currentPlayer} only / numbers or names comma-separated e.g. 1,2 / 'all' / 0 = cancel)",
+                    $"対象にするプレイヤーを選択してください (Enter = {currentPlayer} のみ / 番号または名前をカンマ区切り 例: 1,2 / 'all' = 全員 / 0 = 中止)")
+                : Loc.T(
+                    "Select player(s) to include (number(s) or name(s) comma-separated / 'all' / 0 = cancel)",
+                    "対象にするプレイヤーを選択してください (番号または名前をカンマ区切り / 'all' = 全員 / 0 = 中止)");
+
+            var raw = ConsoleUi.Prompt(promptLabel, defaultDisplay);
+            var (cancelled, selected) = ParsePlayerSelectionChoice(raw, indexedPlayers, defaultPlayers, allPlayerNames);
+            if (cancelled)
+            {
+                return (true, null);
+            }
+
+            if (selected is { Count: > 0 })
+            {
+                return (false, selected);
+            }
+
+            ConsoleUi.Warn(Loc.T(
+                $"Invalid selection. Enter numbers between 1 and {indexedPlayers.Count}, player name(s), 'all', or 0 to cancel.",
+                $"無効な入力です。1〜{indexedPlayers.Count} の番号、プレイヤー名、'all'、または中止する場合は 0 を入力してください。"));
+        }
+    }
+
+    private static void RunFixUnplayed(
+        AppConfig config,
+        string backupsDir,
+        bool dryRun,
+        IReadOnlyCollection<string>? playerOverrides,
+        bool isInteractive)
+    {
+        EnsureOsuPaths(config);
+        if (!dryRun && OsuDbService.IsOsuRunning())
+        {
+            throw new InvalidOperationException(Loc.T(
+                "osu! is currently running! osu! overwrites osu!.db on exit, so please close osu! before repairing osu!.db.",
+                "osu! が起動中です！osu! 終了時に osu!.db が上書きされてしまうため、先に osu! を終了してから実行してください。"));
+        }
+
+        var dbPath = config.ResolveOsuDbPath();
+        var scoresDbPath = config.ResolveScoresDbPath();
+
+        ConsoleUi.Section(Loc.T(
+            "Repairing Played Status, LastPlayed & Grades (scores.db + existing osu!.db grades)",
+            "scores.db と osu!.db 既存ランクからプレイ済み表示（オレンジ化）・最終プレイ日時・ランクを修復しています"));
+
+        var (cancelled, effectivePlayers) = ResolveInteractivePlayerOverride(
+            dbPath,
+            scoresDbPath,
+            playerOverrides,
+            allowPrompt: isInteractive && !dryRun);
+        if (cancelled)
+        {
+            ConsoleUi.Info(Loc.T("Repair cancelled.", "修復をキャンセルしました。"));
+            return;
+        }
+
+        var result = OsuDbService.FixUnplayedFromScoresInPlace(
+            dbPath,
+            scoresDbPath,
+            backupsDir,
+            config.BackupRetentionCount,
+            playerNamesOverride: effectivePlayers,
+            dryRun: dryRun);
+
+        if (!dryRun)
+        {
+            ConsoleUi.Success(result.BeatmapsUpdated > 0
+                ? Loc.T(
+                    $"\nDone! Repaired {result.BeatmapsUpdated:N0} beatmap(s) in osu!.db (Unplayed -> Played: {result.UnplayedFixedCount:N0} [scores.db: {result.UnplayedFixedFromScoresDbCount:N0}, existing grade: {result.UnplayedFixedFromExistingGradeCount:N0}], LastPlayed: {result.LastPlayedUpdatedCount:N0}, Grades: {result.GradesRestoredCount:N0}). Launch osu! (do NOT press F5) to see the restored status.",
+                    $"\n完了しました！osu!.db の {result.BeatmapsUpdated:N0} 件を修復しました（未プレイ→プレイ済み: {result.UnplayedFixedCount:N0} [scores.db 由来: {result.UnplayedFixedFromScoresDbCount:N0}, 既存ランク由来: {result.UnplayedFixedFromExistingGradeCount:N0}] / 最終プレイ日時: {result.LastPlayedUpdatedCount:N0} / ランク表示: {result.GradesRestoredCount:N0}）。osu! を起動するとそのまま反映されます（※F5 は押さないでください）。")
+                : Loc.T(
+                    "\nDone! All beatmaps with scores or grades are already marked as played with up-to-date grades.",
+                    "\n完了しました！スコアまたはランク記録がある譜面はすでにすべてプレイ済み・最新ランク状態です。"));
+        }
+    }
+
+    private static void RunResetUnscored(
+        AppConfig config,
+        string backupsDir,
+        bool dryRun,
+        IReadOnlyCollection<string>? playerOverrides,
+        bool isInteractive)
+    {
+        EnsureOsuPaths(config);
+        if (!dryRun && OsuDbService.IsOsuRunning())
+        {
+            throw new InvalidOperationException(Loc.T(
+                "osu! is currently running! osu! overwrites osu!.db on exit, so please close osu! before modifying osu!.db.",
+                "osu! が起動中です！osu! 終了時に osu!.db が上書きされてしまうため、先に osu! を終了してから実行してください。"));
+        }
+
+        var dbPath = config.ResolveOsuDbPath();
+        var scoresDbPath = config.ResolveScoresDbPath();
+
+        ConsoleUi.Section(Loc.T(
+            "Resetting Unscored Played (Orange) Beatmaps Back to Unplayed (Pink)",
+            "スコア・ランク記録がないオレンジ譜面を未プレイ（ピンク）状態へ戻しています"));
+
+        var (cancelled, effectivePlayers) = ResolveInteractivePlayerOverride(
+            dbPath,
+            scoresDbPath,
+            playerOverrides,
+            allowPrompt: isInteractive && !dryRun);
+        if (cancelled)
+        {
+            ConsoleUi.Info(Loc.T("Reset cancelled.", "リセットをキャンセルしました。"));
+            return;
+        }
+
+        Func<int, bool>? confirmCallback = isInteractive
+            ? count => ConsoleUi.PromptYesNo(
+                Loc.T(
+                    $"Reset {count:N0} orange beatmap(s) that have NO local score and NO grade back to unplayed (pink)?",
+                    $"ローカルスコアもランク記録もないオレンジ譜面 {count:N0} 件を未プレイ（ピンク）に戻しますか？"),
+                defaultYes: false)
+            : null;
+
+        var result = OsuDbService.ResetUnscoredPlayedInPlace(
+            dbPath,
+            scoresDbPath,
+            backupsDir,
+            config.BackupRetentionCount,
+            playerNamesOverride: effectivePlayers,
+            dryRun: dryRun,
+            confirmCallback: confirmCallback);
+
+        if (!dryRun && result.BeatmapsReset > 0)
+        {
+            ConsoleUi.Success(Loc.T(
+                $"\nDone! Reset {result.BeatmapsReset:N0} unscored beatmap(s) back to unplayed (pink) in osu!.db. Launch osu! (do NOT press F5) to see the changes.",
+                $"\n完了しました！スコア・ランク記録のない {result.BeatmapsReset:N0} 件を未プレイ（ピンク）に戻しました。osu! を起動するとそのまま反映されます（※F5 は押さないでください）。"));
         }
     }
 
@@ -480,10 +733,10 @@ public static class Program
             ConsoleUi.Warn(Loc.T(
                 "\n[Warning] 0 owned beatmapsets matched in osu!.db, but your Songs folder is NOT empty!\n" +
                 "          Your config.json may be pointing to an old or empty osu!.db.\n" +
-                "          Please check [7] Settings and confirm the correct osu! folder before downloading.",
+                "          Please check [9] Settings and confirm the correct osu! folder before downloading.",
                 "\n[警告] osu!.db から所持済み譜面が 0 件と判定されましたが、Songs フォルダには譜面が存在します！\n" +
                 "       古い・空の osu!.db を参照している可能性があります。\n" +
-                "       ダウンロードする前に [7] 設定 で正しい osu! フォルダを確認してください。"));
+                "       ダウンロードする前に [9] 設定 で正しい osu! フォルダを確認してください。"));
         }
 
         if (analysis.MissingSets.Count == 0)
@@ -732,8 +985,8 @@ public static class Program
                 "\nAll owned target beatmapsets are already up-to-date with the official catalog!",
                 "\n所持している対象譜面はすべて公式カタログの最新状態です！"));
             ConsoleUi.Info(Loc.T(
-                "Tip: If your local catalog.jsonl was built a long time ago, run [5] Rebuild catalog (--full) once to refresh all historical checksums.",
-                "ヒント: 既存の catalog.jsonl をかなり前に作成した場合は、[5] カタログ再構築（--full）を一度実行すると過去の事後更新も漏れなく検出できます。"));
+                "Tip: If your local catalog.jsonl was built a long time ago, run [7] Rebuild catalog (--full) once to refresh all historical checksums.",
+                "ヒント: 既存の catalog.jsonl をかなり前に作成した場合は、[7] カタログ再構築（--full）を一度実行すると過去の事後更新も漏れなく検出できます。"));
             return;
         }
 
@@ -1168,7 +1421,7 @@ public static class Program
         {
             throw new InvalidOperationException(Loc.T(
                 $"{err} Run 'OsuBeatmapSync setup' to configure your osu! paths.",
-                $"{err} 設定（[7] または 'OsuBeatmapSync setup'）から osu! のパスを設定してください。"));
+                $"{err} 設定（[9] または 'OsuBeatmapSync setup'）から osu! のパスを設定してください。"));
         }
     }
 
@@ -1248,6 +1501,68 @@ public static class Program
         return null;
     }
 
+    public static (bool Cancelled, List<string>? SelectedPlayers) ParsePlayerSelectionChoice(
+        string? rawInput,
+        IReadOnlyList<string> indexedPlayers,
+        IReadOnlyList<string> defaultPlayers,
+        IReadOnlyCollection<string>? allPlayers = null)
+    {
+        var input = (rawInput ?? "").Trim();
+        if (string.IsNullOrEmpty(input))
+        {
+            return defaultPlayers.Count > 0
+                ? (false, defaultPlayers.ToList())
+                : (true, null);
+        }
+
+        var lower = input.ToLowerInvariant();
+        if (lower is "0" or "q" or "quit" or "cancel" or "n" or "no" or "中止" or "キャンセル")
+        {
+            return (true, null);
+        }
+
+        if (lower is "all" or "*" or "全員")
+        {
+            var pool = allPlayers is { Count: > 0 }
+                ? allPlayers.ToList()
+                : indexedPlayers.ToList();
+            return pool.Count > 0 ? (false, pool) : (false, null);
+        }
+
+        var knownSet = allPlayers is not null
+            ? new HashSet<string>(allPlayers, StringComparer.OrdinalIgnoreCase)
+            : new HashSet<string>(indexedPlayers, StringComparer.OrdinalIgnoreCase);
+
+        var selected = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var part in input.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (int.TryParse(part, out var index))
+            {
+                if (index >= 1 && index <= indexedPlayers.Count)
+                {
+                    var name = indexedPlayers[index - 1];
+                    if (seen.Add(name)) selected.Add(name);
+                }
+                else if (knownSet.Contains(part))
+                {
+                    if (seen.Add(part)) selected.Add(part);
+                }
+                else
+                {
+                    return (false, null);
+                }
+            }
+            else if (!string.IsNullOrWhiteSpace(part))
+            {
+                if (seen.Add(part)) selected.Add(part);
+            }
+        }
+
+        return selected.Count > 0 ? (false, selected) : (false, null);
+    }
+
     private static string FormatFileSize(long bytes)
     {
         if (bytes >= 1024L * 1024L)
@@ -1286,6 +1601,36 @@ public static class Program
         return null;
     }
 
+    private static List<string>? ParseStringListOption(string[] flags, string name)
+    {
+        var values = new List<string>();
+        for (int i = 0; i < flags.Length; i++)
+        {
+            string? raw = null;
+            if (flags[i].Equals(name, StringComparison.OrdinalIgnoreCase) && i + 1 < flags.Length)
+            {
+                raw = flags[++i];
+            }
+            else if (flags[i].StartsWith(name + "=", StringComparison.OrdinalIgnoreCase))
+            {
+                raw = flags[i][(name.Length + 1)..];
+            }
+
+            if (!string.IsNullOrWhiteSpace(raw))
+            {
+                foreach (var part in raw.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                {
+                    if (!string.IsNullOrEmpty(part))
+                    {
+                        values.Add(part);
+                    }
+                }
+            }
+        }
+
+        return values.Count > 0 ? values : null;
+    }
+
     private static void PrintHelp()
     {
         Console.WriteLine(Loc.T(
@@ -1293,22 +1638,25 @@ public static class Program
             $"OsuBeatmapSync v{AppVersion} - osu! 譜面自動ダウンロード ＆ Ranked日時順整列ツール"));
         Console.WriteLine();
         Console.WriteLine(Loc.T("Usage:", "使い方:"));
-        Console.WriteLine(Loc.T("  OsuBeatmapSync                     Launch interactive menu (recommended)", "  OsuBeatmapSync                     対話式メニューを起動（推奨）"));
-        Console.WriteLine(Loc.T("  OsuBeatmapSync setup               Run interactive configuration wizard", "  OsuBeatmapSync setup               対話式セットアップを実行"));
-        Console.WriteLine(Loc.T("  OsuBeatmapSync align [options]     Align Date Added order in osu!.db to official Ranked dates", "  OsuBeatmapSync align [options]     osu!.db の並び順を公式 Ranked 日時順に整列"));
-        Console.WriteLine(Loc.T("  OsuBeatmapSync sync [options]      Download, MD5-verify, and stage missing beatmaps into Songs", "  OsuBeatmapSync sync [options]      未所持譜面のDL・MD5検証・Songs配置を実行"));
-        Console.WriteLine(Loc.T("  OsuBeatmapSync update [options]    Update outdated owned beatmaps while preserving local/practice diffs", "  OsuBeatmapSync update [options]    更新がある所持譜面を最新化（自作・練習用差分を保護）"));
-        Console.WriteLine(Loc.T("  OsuBeatmapSync analyze [options]   Check owned, missing, outdated, and out-of-order beatmapset counts", "  OsuBeatmapSync analyze [options]   所持数・未所持数・更新あり・順序ズレの確認のみ実行"));
-        Console.WriteLine(Loc.T("  OsuBeatmapSync update-catalog      Update local beatmap catalog from osu! API v2", "  OsuBeatmapSync update-catalog      公式カタログを osu! API v2 から更新"));
-        Console.WriteLine(Loc.T("  OsuBeatmapSync restore             Restore osu!.db from an automatic backup", "  OsuBeatmapSync restore             自動バックアップから osu!.db を復元"));
+        Console.WriteLine(Loc.T("  OsuBeatmapSync                       Launch interactive menu (recommended)", "  OsuBeatmapSync                       対話式メニューを起動（推奨）"));
+        Console.WriteLine(Loc.T("  OsuBeatmapSync setup                 Run interactive configuration wizard", "  OsuBeatmapSync setup                 対話式セットアップを実行"));
+        Console.WriteLine(Loc.T("  OsuBeatmapSync align [options]       Align Date Added order in osu!.db to official Ranked dates", "  OsuBeatmapSync align [options]       osu!.db の並び順を公式 Ranked 日時順に整列"));
+        Console.WriteLine(Loc.T("  OsuBeatmapSync sync [options]        Download, MD5-verify, and stage missing beatmaps into Songs", "  OsuBeatmapSync sync [options]        未所持譜面のDL・MD5検証・Songs配置を実行"));
+        Console.WriteLine(Loc.T("  OsuBeatmapSync update [options]      Update outdated owned beatmaps while preserving local/practice diffs", "  OsuBeatmapSync update [options]      更新がある所持譜面を最新化（自作・練習用差分を保護）"));
+        Console.WriteLine(Loc.T("  OsuBeatmapSync fix-unplayed [opts]   Restore played (orange) status, LastPlayed & grades from scores.db/osu!.db", "  OsuBeatmapSync fix-unplayed [opts]   scores.db・既存ランクからプレイ済み(オレンジ)表示・最終プレイ日時・ランクを修復"));
+        Console.WriteLine(Loc.T("  OsuBeatmapSync reset-unscored [opts] Reset played (orange) beatmaps with no score/grade back to unplayed (pink)", "  OsuBeatmapSync reset-unscored [opts] スコア・ランク記録がないオレンジ譜面を未プレイ(ピンク)に戻す"));
+        Console.WriteLine(Loc.T("  OsuBeatmapSync analyze [options]     Check owned, missing, outdated, and out-of-order beatmapset counts", "  OsuBeatmapSync analyze [options]     所持数・未所持数・更新あり・順序ズレの確認のみ実行"));
+        Console.WriteLine(Loc.T("  OsuBeatmapSync update-catalog        Update local beatmap catalog from osu! API v2", "  OsuBeatmapSync update-catalog        公式カタログを osu! API v2 から更新"));
+        Console.WriteLine(Loc.T("  OsuBeatmapSync restore               Restore osu!.db from an automatic backup", "  OsuBeatmapSync restore               自動バックアップから osu!.db を復元"));
         Console.WriteLine();
         Console.WriteLine(Loc.T("Options:", "オプション:"));
         Console.WriteLine(Loc.T("  --lang <auto|en|ja>  Override display language (default: auto-detect from OS)", "  --lang <auto|en|ja>  表示言語を指定（既定: OS 言語から自動判定）"));
         Console.WriteLine(Loc.T("  --base-dir <path>    Override base directory for config.json, data/, backups/, downloads/, logs/", "  --base-dir <path>    config.json や data/・backups/ 等の保存先ディレクトリを指定"));
-        Console.WriteLine(Loc.T("  --dry-run            (align/update) Preview changes without downloading or modifying files", "  --dry-run            (align/update) ファイルを変更・DLせずに予定件数を確認"));
+        Console.WriteLine(Loc.T("  --dry-run            (align/update/fix-unplayed/reset-unscored) Preview changes without modifying files", "  --dry-run            (align/update/fix-unplayed/reset-unscored) ファイルを変更・DLせずに予定件数を確認"));
+        Console.WriteLine(Loc.T("  --player <name,...>  (fix-unplayed/reset-unscored) Override target osu! username(s) (default: osu!.db player)", "  --player <name,...>  (fix-unplayed/reset-unscored) 対象プレイヤー名を指定（カンマ区切り可・既定: osu!.db のログイン名）"));
         Console.WriteLine(Loc.T("  --no-disk-sync       (align) Update osu!.db only; skip updating .osu/folder timestamps on disk", "  --no-disk-sync       (align) osu!.db のみ更新（ディスク日時同期をスキップ）"));
         Console.WriteLine(Loc.T("  --limit N            (sync/update) Process at most N beatmapsets in this run", "  --limit N            (sync/update) 今回の処理上限を N セットに制限"));
-        Console.WriteLine(Loc.T("  --yes, -y            (sync/update) Skip interactive confirmation prompts", "  --yes, -y            (sync/update) 確認プロンプトをスキップ"));
+        Console.WriteLine(Loc.T("  --yes, -y            (sync/update/reset-unscored) Skip interactive confirmation prompts", "  --yes, -y            (sync/update/reset-unscored) 確認プロンプトをスキップ"));
         Console.WriteLine(Loc.T("  --skip-catalog       (align/sync/update/analyze) Skip osu! API catalog update and use local catalog.jsonl", "  --skip-catalog       (align/sync/update/analyze) カタログ更新をスキップし既存ファイルを使用"));
         Console.WriteLine(Loc.T("  --full               (update-catalog) Force a complete catalog rebuild from scratch", "  --full               (update-catalog) カタログを最初から全件再構築"));
     }

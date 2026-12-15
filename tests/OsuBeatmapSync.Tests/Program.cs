@@ -36,6 +36,11 @@ internal static class Program
         RunTest("BeatmapUpdaterService rejects non-direct subdirectory paths for deletion safety", TestDirectSubdirectorySafetyGuard);
         RunTest("OsuApiClient search URLs include nsfw=true and ParseBeatmapSet extracts nsfw/availability flags", TestNsfwAndAvailabilityParsing);
         RunTest("CatalogService detects unresolved Ranked/Approved/Loved candidates from osu!.db", TestFindUnresolvedLeaderboardCandidates);
+        RunTest("ScoresDbService calculates grades accurately across all 4 modes and mod combinations", TestScoresDbGradeCalculation);
+        RunTest("ScoresDbService parses standard, TargetPractice, and legacy scoreVersion scores.db with integrity checks", TestScoresDbParsingAndIntegrity);
+        RunTest("OsuDbService repairs IsUnplayed, LastPlayed, and Grades in-place from scores.db and existing grades", TestFixUnplayedFromScoresInPlace);
+        RunTest("OsuDbService resets unscored played (orange) beatmaps back to unplayed (pink) safely", TestResetUnscoredPlayedInPlace);
+        RunTest("Player selection parser handles default, multi-index, names, all, cancel, and invalid inputs", TestPlayerSelectionChoiceParser);
 
         Console.WriteLine($"\nTest Summary: {_passed} passed, {_failed} failed.");
         return _failed == 0 ? 0 : 1;
@@ -835,6 +840,377 @@ internal static class Program
         }
     }
 
+    private static void TestScoresDbGradeCalculation()
+    {
+        // osu!standard (mode 0)
+        Assert(ScoresDbService.CalculateGrade(0, 500, 0, 0, 100, 0, 0, 0) == ScoresDbService.GradeX, "Std 100% NoMod should be X (SS).");
+        Assert(ScoresDbService.CalculateGrade(0, 500, 0, 0, 100, 0, 0, ScoresDbService.ModHidden) == ScoresDbService.GradeXH, "Std 100% HD should be XH (SSH).");
+        Assert(ScoresDbService.CalculateGrade(0, 95, 4, 1, 0, 0, 0, 0) == ScoresDbService.GradeS, "Std >90% 300s, <=1% 50s, 0 miss should be S.");
+        Assert(ScoresDbService.CalculateGrade(0, 95, 4, 1, 0, 0, 0, ScoresDbService.ModFlashlight) == ScoresDbService.GradeSH, "Std S with FL should be SH.");
+        Assert(ScoresDbService.CalculateGrade(0, 95, 3, 2, 0, 0, 0, 0) == ScoresDbService.GradeA, "Std >1% 50s should drop S to A.");
+        Assert(ScoresDbService.CalculateGrade(0, 91, 8, 0, 0, 0, 1, 0) == ScoresDbService.GradeA, "Std >90% 300s with miss should be A.");
+        Assert(ScoresDbService.CalculateGrade(0, 81, 19, 0, 0, 0, 0, 0) == ScoresDbService.GradeA, "Std >80% 300s with 0 miss should be A.");
+        Assert(ScoresDbService.CalculateGrade(0, 81, 18, 0, 0, 0, 1, 0) == ScoresDbService.GradeB, "Std >80% 300s with miss should be B.");
+        Assert(ScoresDbService.CalculateGrade(0, 71, 29, 0, 0, 0, 0, 0) == ScoresDbService.GradeB, "Std >70% 300s with 0 miss should be B.");
+        Assert(ScoresDbService.CalculateGrade(0, 61, 39, 0, 0, 0, 0, 0) == ScoresDbService.GradeC, "Std >60% 300s should be C.");
+        Assert(ScoresDbService.CalculateGrade(0, 50, 40, 5, 0, 0, 5, 0) == ScoresDbService.GradeD, "Std <=60% 300s should be D.");
+
+        // osu!taiko (mode 1)
+        Assert(ScoresDbService.CalculateGrade(1, 300, 0, 0, 0, 0, 0, 0) == ScoresDbService.GradeX, "Taiko 100% should be X.");
+        Assert(ScoresDbService.CalculateGrade(1, 95, 5, 0, 0, 0, 0, ScoresDbService.ModHidden) == ScoresDbService.GradeSH, "Taiko >90% 300s 0 miss HD should be SH.");
+        Assert(ScoresDbService.CalculateGrade(1, 85, 10, 0, 0, 0, 5, 0) == ScoresDbService.GradeB, "Taiko >80% with miss should be B.");
+
+        // osu!catch (mode 2)
+        Assert(ScoresDbService.CalculateGrade(2, 100, 50, 50, 0, 0, 0, 0) == ScoresDbService.GradeX, "Catch 100% should be X.");
+        Assert(ScoresDbService.CalculateGrade(2, 99, 0, 0, 0, 1, 0, 0) == ScoresDbService.GradeS, "Catch 99% should be S.");
+        Assert(ScoresDbService.CalculateGrade(2, 98, 0, 0, 0, 2, 0, 0) == ScoresDbService.GradeA, "Catch exact 98% should be A.");
+        Assert(ScoresDbService.CalculateGrade(2, 91, 0, 0, 0, 5, 4, 0) == ScoresDbService.GradeB, "Catch 91% should be B.");
+        Assert(ScoresDbService.CalculateGrade(2, 86, 0, 0, 0, 10, 4, 0) == ScoresDbService.GradeC, "Catch 86% should be C.");
+        Assert(ScoresDbService.CalculateGrade(2, 80, 0, 0, 0, 10, 10, 0) == ScoresDbService.GradeD, "Catch 80% should be D.");
+
+        // osu!mania (mode 3)
+        Assert(ScoresDbService.CalculateGrade(3, 50, 0, 0, 50, 0, 0, 0) == ScoresDbService.GradeX, "Mania ScoreV1 all Geki+300 should be X.");
+        Assert(ScoresDbService.CalculateGrade(3, 50, 0, 0, 50, 0, 0, ScoresDbService.ModFadeIn) == ScoresDbService.GradeXH, "Mania SS with FadeIn should be XH.");
+        Assert(ScoresDbService.CalculateGrade(3, 50, 0, 0, 50, 0, 0, ScoresDbService.ModScoreV2) == ScoresDbService.GradeS, "Mania ScoreV2 with 300s should be S, not SS.");
+        Assert(ScoresDbService.CalculateGrade(3, 0, 0, 0, 100, 0, 0, ScoresDbService.ModScoreV2) == ScoresDbService.GradeX, "Mania ScoreV2 all MAX should be X.");
+        Assert(ScoresDbService.CalculateGrade(3, 81, 9, 0, 0, 10, 0, 0) == ScoresDbService.GradeA, "Mania >90% (90.67%) should be A.");
+        Assert(ScoresDbService.CalculateGrade(3, 80, 10, 0, 0, 10, 0, 0) == ScoresDbService.GradeB, "Mania exact 90.0% should be B.");
+        Assert(ScoresDbService.CalculateGrade(3, 65, 15, 0, 0, 20, 0, 0) == ScoresDbService.GradeB, "Mania >80% (83.33%) should be B.");
+        Assert(ScoresDbService.CalculateGrade(3, 60, 20, 0, 0, 20, 0, 0) == ScoresDbService.GradeC, "Mania exact 80.0% should be C.");
+
+        // Unranked mods must not produce passing grades
+        Assert(ScoresDbService.CalculateGrade(0, 500, 0, 0, 0, 0, 0, ScoresDbService.ModRelax) == ScoresDbService.GradeN, "Relax must return GradeN.");
+        Assert(ScoresDbService.CalculateGrade(0, 500, 0, 0, 0, 0, 0, ScoresDbService.ModAutoplay) == ScoresDbService.GradeN, "Autoplay must return GradeN.");
+
+        // Grade priority: XH > X > SH > S > A > B > C > D > N
+        Assert(ScoresDbService.IsBetterGrade(ScoresDbService.GradeX, ScoresDbService.GradeSH), "Gold SS (X) must outrank Silver S (SH).");
+        Assert(ScoresDbService.IsBetterGrade(ScoresDbService.GradeXH, ScoresDbService.GradeX), "Silver SS (XH) must outrank Gold SS (X).");
+        Assert(!ScoresDbService.IsBetterGrade(ScoresDbService.GradeS, ScoresDbService.GradeX), "S must not outrank X.");
+        Assert(!ScoresDbService.IsBetterGrade(ScoresDbService.GradeN, ScoresDbService.GradeD), "None must not outrank D.");
+    }
+
+    private static void TestScoresDbParsingAndIntegrity()
+    {
+        var tempDir = CreateTempDir();
+        try
+        {
+            var scoresPath = Path.Combine(tempDir, "scores.db");
+            WriteSyntheticScoresDb(scoresPath, 20250107, new[]
+            {
+                ("md5_a", new[]
+                {
+                    new SyntheticScore(0, 20250107, "md5_a", "TestPlayer", 100, 0, 0, 20, 0, 0, ScoresDbService.ModTargetPractice, 638000000000000000L),
+                    new SyntheticScore(0, 20250107, "md5_a", "OtherPlayer", 100, 0, 0, 20, 0, 0, 0, 638100000000000000L),
+                    new SyntheticScore(0, 20250107, "md5_a", "TestPlayer", 100, 0, 0, 20, 0, 0, ScoresDbService.ModAutoplay, 638200000000000000L)
+                })
+            });
+
+            var scan = ScoresDbService.ScanScoresDb(scoresPath, new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "testplayer" });
+            Assert(scan.TotalScores == 3, $"Expected 3 total scores, got {scan.TotalScores}.");
+            Assert(scan.MatchedScores == 1, $"Expected 1 matched score (excluding OtherPlayer & Autoplay), got {scan.MatchedScores}.");
+            Assert(scan.SkippedOtherPlayerScores == 1, $"Expected 1 skipped other-player score, got {scan.SkippedOtherPlayerScores}.");
+            Assert(scan.SkippedAutomodScores == 1, $"Expected 1 skipped automod score, got {scan.SkippedAutomodScores}.");
+            Assert(scan.ScoreCountsByPlayer["TestPlayer"] == 1, $"Automod scores must not be counted in ScoreCountsByPlayer (got {scan.ScoreCountsByPlayer["TestPlayer"]}).");
+            Assert(scan.SummariesByMd5["md5_a"].LatestTimestampTicks == 638000000000000000L, "TargetPractice score timestamp mismatch.");
+            Assert(scan.SummariesByMd5["md5_a"].GradeStd == ScoresDbService.GradeX, "TargetPractice SS grade mismatch.");
+
+            // Legacy scoreVersion-gated OnlineScoreId fallback test (scoreVersion 20130101 -> 4-byte OnlineScoreId)
+            var legacyPath = Path.Combine(tempDir, "scores_legacy.db");
+            WriteSyntheticScoresDb(legacyPath, 20250107, new[]
+            {
+                ("md5_old", new[]
+                {
+                    new SyntheticScore(0, 20130101, "md5_old", "TestPlayer", 95, 5, 0, 10, 0, 0, 0, 635000000000000000L)
+                })
+            }, useScoreVersionForOnlineId: true);
+
+            var legacyScan = ScoresDbService.ScanScoresDb(legacyPath, new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "TestPlayer" });
+            Assert(legacyScan.MatchedScores == 1 && legacyScan.SummariesByMd5["md5_old"].GradeStd == ScoresDbService.GradeS,
+                "Legacy scoreVersion-gated scores.db fallback parser failed.");
+
+            // Corrupt trailing bytes must throw InvalidDataException
+            var corruptPath = Path.Combine(tempDir, "scores_corrupt.db");
+            WriteSyntheticScoresDb(corruptPath, 20250107, new[]
+            {
+                ("md5_a", new[]
+                {
+                    new SyntheticScore(0, 20250107, "md5_a", "TestPlayer", 100, 0, 0, 0, 0, 0, 0, 638000000000000000L)
+                })
+            }, extraTrailingBytes: 5);
+
+            bool threw = false;
+            try
+            {
+                ScoresDbService.ScanScoresDb(corruptPath);
+            }
+            catch (InvalidDataException)
+            {
+                threw = true;
+            }
+            Assert(threw, "ScanScoresDb must throw InvalidDataException on trailing garbage bytes.");
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    private static void TestFixUnplayedFromScoresInPlace()
+    {
+        var tempDir = CreateTempDir();
+        try
+        {
+            var dbPath = Path.Combine(tempDir, "osu!.db");
+            var scoresPath = Path.Combine(tempDir, "scores.db");
+            var backupsDir = Path.Combine(tempDir, "backups");
+
+            long t1 = new DateTime(2024, 5, 10, 12, 0, 0, DateTimeKind.Utc).Ticks;
+            long t2 = new DateTime(2025, 1, 20, 8, 30, 0, DateTimeKind.Utc).Ticks;
+            long tNewer = new DateTime(2026, 2, 1, 0, 0, 0, DateTimeKind.Utc).Ticks;
+
+            WriteSyntheticOsuDb(dbPath, 20250107, new[]
+            {
+                // 0: Ranked std map wrongly marked IsUnplayed=true; player has HD SS (std) + S (taiko)
+                new SyntheticBeatmap(100, 1001, "md5_fix_multi", 1000, "100 Artist - Map1", "a.osu", RankedStatus: 4, Mode: 0, IsUnplayed: true, LastPlayedTicks: 0),
+                // 1: Unranked/practice mania diff wrongly marked IsUnplayed=true -> must ALSO be fixed (all beatmaps targeted)
+                new SyntheticBeatmap(-1, -1, "md5_practice_mania", 2000, "Practice Folder", "p.osu", RankedStatus: 1, Mode: 3, IsUnplayed: true, LastPlayedTicks: 0),
+                // 2: Only another player's replay exists -> must remain unplayed (pink)
+                new SyntheticBeatmap(300, 3001, "md5_other_only", 3000, "300 Other Replay", "o.osu", RankedStatus: 4, Mode: 0, IsUnplayed: true, LastPlayedTicks: 0),
+                // 3: Already played with better existing grade (XH) and newer LastPlayed -> must NOT downgrade
+                new SyntheticBeatmap(400, 4001, "md5_already_better", 4000, "400 Better Map", "b.osu", RankedStatus: 4, Mode: 0, IsUnplayed: false, LastPlayedTicks: tNewer, GradeStd: ScoresDbService.GradeXH),
+                // 4: Player has only a Relax score -> mark played & update LastPlayed, but keep GradeStd=9
+                new SyntheticBeatmap(500, 5001, "md5_relax_only", 5000, "500 Relax Map", "r.osu", RankedStatus: 4, Mode: 0, IsUnplayed: true, LastPlayedTicks: 0),
+                // 5: Played under previous username "OldPlayerName"
+                new SyntheticBeatmap(600, 6001, "md5_old_name", 6000, "600 Old Name Map", "n.osu", RankedStatus: 4, Mode: 0, IsUnplayed: true, LastPlayedTicks: 0),
+                // 6: Scatman-style case: IsUnplayed=true, NO entry in scores.db, but existing passing grades (C std, SS ctb) in osu!.db!
+                new SyntheticBeatmap(18, 80, "md5_existing_grade_only", 7000, "Scatman John - Scatman", "scatman.osu", RankedStatus: 4, Mode: 0, IsUnplayed: true, LastPlayedTicks: t1, GradeStd: ScoresDbService.GradeC, GradeCtb: ScoresDbService.GradeX),
+                // 7: IsUnplayed=true, LastPlayed>0, NO grades and NO scores.db entry -> must remain unplayed (pink)
+                new SyntheticBeatmap(700, 7001, "md5_lastplayed_no_grade", 8000, "700 Quit Map", "q.osu", RankedStatus: 4, Mode: 0, IsUnplayed: true, LastPlayedTicks: t1)
+            });
+
+            WriteSyntheticScoresDb(scoresPath, 20250107, new[]
+            {
+                ("md5_fix_multi", new[]
+                {
+                    new SyntheticScore(0, 20250107, "md5_fix_multi", "TestPlayer", 200, 0, 0, 50, 0, 0, ScoresDbService.ModHidden, t1),
+                    new SyntheticScore(1, 20250107, "md5_fix_multi", "TestPlayer", 95, 5, 0, 0, 0, 0, 0, t2),
+                    new SyntheticScore(0, 20250107, "md5_fix_multi", "OtherGuy", 200, 0, 0, 50, 0, 0, 0, tNewer)
+                }),
+                ("md5_practice_mania", new[]
+                {
+                    new SyntheticScore(3, 20250107, "md5_practice_mania", "testplayer", 90, 0, 0, 8, 2, 0, ScoresDbService.ModFadeIn, t2)
+                }),
+                ("md5_other_only", new[]
+                {
+                    new SyntheticScore(0, 20250107, "md5_other_only", "OtherGuy", 100, 0, 0, 0, 0, 0, 0, t2)
+                }),
+                ("md5_already_better", new[]
+                {
+                    new SyntheticScore(0, 20250107, "md5_already_better", "TestPlayer", 85, 15, 0, 0, 0, 0, 0, t1)
+                }),
+                ("md5_relax_only", new[]
+                {
+                    new SyntheticScore(0, 20250107, "md5_relax_only", "TestPlayer", 200, 0, 0, 0, 0, 0, ScoresDbService.ModRelax, t1)
+                }),
+                ("md5_old_name", new[]
+                {
+                    new SyntheticScore(0, 20250107, "md5_old_name", "OldPlayerName", 100, 0, 0, 0, 0, 0, 0, t1)
+                })
+            });
+
+            // 1. Dry run must not modify osu!.db or create backups
+            var dryResult = OsuDbService.FixUnplayedFromScoresInPlace(dbPath, scoresPath, backupsDir, 5, dryRun: true, skipOsuRunningCheck: true);
+            Assert(dryResult.BeatmapsUpdated == 4, $"Dry run expected 4 beatmaps to update, got {dryResult.BeatmapsUpdated}.");
+            Assert(dryResult.UnplayedFixedCount == 4, $"Dry run expected 4 unplayed fixes, got {dryResult.UnplayedFixedCount}.");
+            Assert(dryResult.UnplayedFixedFromScoresDbCount == 3, $"Dry run expected 3 fixes from scores.db, got {dryResult.UnplayedFixedFromScoresDbCount}.");
+            Assert(dryResult.UnplayedFixedFromExistingGradeCount == 1, $"Dry run expected 1 fix from existing osu!.db grade, got {dryResult.UnplayedFixedFromExistingGradeCount}.");
+            Assert(dryResult.LastPlayedUpdatedCount == 3, $"Dry run expected 3 LastPlayed updates, got {dryResult.LastPlayedUpdatedCount}.");
+            Assert(dryResult.GradesRestoredCount == 3, $"Dry run expected 3 grade slots restored (std+taiko on #0, mania on #1), got {dryResult.GradesRestoredCount}.");
+            Assert(OsuDbService.ListBackups(backupsDir).Count == 0, "Dry run must not create backups.");
+            Assert(OsuDbService.ScanOsuDb(dbPath).Records[0].IsUnplayed, "Dry run must not modify osu!.db.");
+
+            // 2. Real run (default = current player "TestPlayer" from osu!.db)
+            var realResult = OsuDbService.FixUnplayedFromScoresInPlace(dbPath, scoresPath, backupsDir, 5, dryRun: false, skipOsuRunningCheck: true);
+            Assert(realResult.BeatmapsUpdated == 4 && realResult.BackupPath is not null, "Real run must update 4 beatmaps and create a backup.");
+            Assert(OsuDbService.ListBackups(backupsDir).Count == 1, "Expected 1 backup after repair.");
+
+            var after = OsuDbService.ScanOsuDb(dbPath);
+            // #0: repaired
+            Assert(!after.Records[0].IsUnplayed, "Beatmap #0 must now be marked played (orange).");
+            Assert(after.Records[0].LastPlayedTicks == t2, "Beatmap #0 LastPlayed must be max of TestPlayer's scores (not OtherGuy's).");
+            Assert(after.Records[0].GradeStd == ScoresDbService.GradeXH, $"Beatmap #0 GradeStd expected XH(0), got {after.Records[0].GradeStd}.");
+            Assert(after.Records[0].GradeTaiko == ScoresDbService.GradeS, $"Beatmap #0 GradeTaiko expected S(3), got {after.Records[0].GradeTaiko}.");
+            Assert(after.Records[0].GradeCtb == ScoresDbService.GradeN && after.Records[0].GradeMania == ScoresDbService.GradeN, "Unplayed mode grades on #0 must remain GradeN.");
+
+            // #1: unranked/practice mania diff repaired
+            Assert(!after.Records[1].IsUnplayed, "Unranked practice diff #1 must be marked played.");
+            Assert(after.Records[1].LastPlayedTicks == t2, "Beatmap #1 LastPlayed mismatch.");
+            Assert(after.Records[1].GradeMania == ScoresDbService.GradeSH, $"Beatmap #1 GradeMania expected SH(1), got {after.Records[1].GradeMania}.");
+
+            // #2: other player's replay only -> untouched
+            Assert(after.Records[2].IsUnplayed && after.Records[2].LastPlayedTicks == 0 && after.Records[2].GradeStd == ScoresDbService.GradeN,
+                "Beatmap #2 (other player only) must remain untouched.");
+
+            // #3: already better grade & newer LastPlayed -> untouched
+            Assert(!after.Records[3].IsUnplayed && after.Records[3].LastPlayedTicks == tNewer && after.Records[3].GradeStd == ScoresDbService.GradeXH,
+                "Beatmap #3 must not downgrade existing grade or overwrite newer LastPlayed.");
+
+            // #4: Relax score -> played + LastPlayed set, grade untouched
+            Assert(!after.Records[4].IsUnplayed && after.Records[4].LastPlayedTicks == t1 && after.Records[4].GradeStd == ScoresDbService.GradeN,
+                "Beatmap #4 (Relax only) should mark played/LastPlayed without setting a passing grade.");
+
+            // #5: OldPlayerName untouched when using default player
+            Assert(after.Records[5].IsUnplayed, "Beatmap #5 (OldPlayerName) should remain untouched without --player override.");
+
+            // #6: Existing passing grade in osu!.db without local scores.db entry -> must be marked played (orange) while preserving LastPlayed & Grades
+            Assert(!after.Records[6].IsUnplayed && after.Records[6].LastPlayedTicks == t1 &&
+                   after.Records[6].GradeStd == ScoresDbService.GradeC && after.Records[6].GradeCtb == ScoresDbService.GradeX,
+                "Beatmap #6 (existing osu!.db grade without scores.db entry) must be repaired to played (orange).");
+
+            // #7: LastPlayed>0 without any grade or scores.db entry -> must remain unplayed (pink)
+            Assert(after.Records[7].IsUnplayed, "Beatmap #7 (LastPlayed>0 with no grade and no score) must remain unplayed.");
+
+            // 3. Second run must be idempotent (0 updates)
+            var secondRun = OsuDbService.FixUnplayedFromScoresInPlace(dbPath, scoresPath, backupsDir, 5, dryRun: false, skipOsuRunningCheck: true);
+            Assert(secondRun.BeatmapsUpdated == 0, $"Second run should be idempotent (0 updates), got {secondRun.BeatmapsUpdated}.");
+
+            // 4. Explicit --player override picks up OldPlayerName too
+            var overrideRun = OsuDbService.FixUnplayedFromScoresInPlace(
+                dbPath,
+                scoresPath,
+                backupsDir,
+                5,
+                playerNamesOverride: new[] { "TestPlayer", "OldPlayerName" },
+                dryRun: false,
+                skipOsuRunningCheck: true);
+            Assert(overrideRun.BeatmapsUpdated == 1, $"Override run expected 1 update (#5), got {overrideRun.BeatmapsUpdated}.");
+            var afterOverride = OsuDbService.ScanOsuDb(dbPath);
+            Assert(!afterOverride.Records[5].IsUnplayed && afterOverride.Records[5].GradeStd == ScoresDbService.GradeX,
+                "Beatmap #5 should be repaired when OldPlayerName is included via override.");
+
+            // 5. Restore original backup reverts everything
+            OsuDbService.RestoreBackup(realResult.BackupPath!, dbPath, backupsDir, 5, skipOsuRunningCheck: true);
+            var restored = OsuDbService.ScanOsuDb(dbPath);
+            Assert(restored.Records[0].IsUnplayed && restored.Records[0].GradeStd == ScoresDbService.GradeN,
+                "Restored osu!.db must match original unplayed state.");
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    private static void TestResetUnscoredPlayedInPlace()
+    {
+        var tempDir = CreateTempDir();
+        try
+        {
+            var dbPath = Path.Combine(tempDir, "osu!.db");
+            var scoresPath = Path.Combine(tempDir, "scores.db");
+            var backupsDir = Path.Combine(tempDir, "backups");
+            long t1 = new DateTime(2025, 3, 1, 0, 0, 0, DateTimeKind.Utc).Ticks;
+
+            WriteSyntheticOsuDb(dbPath, 20250107, new[]
+            {
+                // 0: Orange (played), NO grade, NO scores.db -> MUST reset to pink + LastPlayed=0
+                new SyntheticBeatmap(10, 101, "md5_quit_only", 1000, "10 Quit Map", "a.osu", IsUnplayed: false, LastPlayedTicks: t1),
+                // 1: Orange (played), NO grade, only OtherGuy in scores.db -> MUST reset to pink + LastPlayed=0
+                new SyntheticBeatmap(20, 201, "md5_other_player_score", 2000, "20 Other Map", "b.osu", IsUnplayed: false, LastPlayedTicks: t1),
+                // 2: Orange (played), NO grade in osu!.db yet, but TestPlayer HAS local score in scores.db -> MUST stay orange!
+                new SyntheticBeatmap(30, 301, "md5_has_local_score", 3000, "30 Local Score Map", "c.osu", IsUnplayed: false, LastPlayedTicks: t1),
+                // 3: Orange (played), HAS passing grade (A) in osu!.db, NO scores.db -> MUST stay orange!
+                new SyntheticBeatmap(40, 401, "md5_has_online_grade", 4000, "40 Online Grade Map", "d.osu", IsUnplayed: false, LastPlayedTicks: t1, GradeStd: ScoresDbService.GradeA),
+                // 4: Orange (played), only GradeF (8), NO scores.db -> MUST reset to pink + LastPlayed=0
+                new SyntheticBeatmap(50, 501, "md5_fail_only", 5000, "50 Fail Map", "e.osu", IsUnplayed: false, LastPlayedTicks: t1, GradeStd: ScoresDbService.GradeF),
+                // 5: Already pink (unplayed) -> ignored
+                new SyntheticBeatmap(60, 601, "md5_already_pink", 6000, "60 Pink Map", "f.osu", IsUnplayed: true, LastPlayedTicks: 0)
+            });
+
+            WriteSyntheticScoresDb(scoresPath, 20250107, new[]
+            {
+                ("md5_other_player_score", new[]
+                {
+                    new SyntheticScore(0, 20250107, "md5_other_player_score", "OtherGuy", 100, 0, 0, 0, 0, 0, 0, t1)
+                }),
+                ("md5_has_local_score", new[]
+                {
+                    new SyntheticScore(0, 20250107, "md5_has_local_score", "TestPlayer", 100, 0, 0, 0, 0, 0, 0, t1)
+                })
+            });
+
+            // 1. Dry run must not modify file or create backups
+            var dry = OsuDbService.ResetUnscoredPlayedInPlace(dbPath, scoresPath, backupsDir, 5, dryRun: true, skipOsuRunningCheck: true);
+            Assert(dry.TotalPlayedRecords == 5, $"Expected 5 played records, got {dry.TotalPlayedRecords}.");
+            Assert(dry.BeatmapsReset == 3, $"Dry run expected 3 reset candidates, got {dry.BeatmapsReset}.");
+            Assert(dry.LastPlayedClearedCount == 3, $"Dry run expected 3 LastPlayed clears, got {dry.LastPlayedClearedCount}.");
+            Assert(OsuDbService.ListBackups(backupsDir).Count == 0, "Dry run must not create backups.");
+
+            // 2. Cancelled via confirmCallback -> must not modify file or create backups
+            var cancelled = OsuDbService.ResetUnscoredPlayedInPlace(
+                dbPath, scoresPath, backupsDir, 5, dryRun: false, skipOsuRunningCheck: true, confirmCallback: _ => false);
+            Assert(cancelled.BeatmapsReset == 0 && OsuDbService.ListBackups(backupsDir).Count == 0,
+                "Cancelled reset must not modify osu!.db or create backups.");
+
+            // 3. Real run
+            var real = OsuDbService.ResetUnscoredPlayedInPlace(
+                dbPath, scoresPath, backupsDir, 5, dryRun: false, skipOsuRunningCheck: true, confirmCallback: c => c == 3);
+            Assert(real.BeatmapsReset == 3 && real.BackupPath is not null, "Real reset must update 3 beatmaps and create backup.");
+
+            var after = OsuDbService.ScanOsuDb(dbPath);
+            Assert(after.Records[0].IsUnplayed && after.Records[0].LastPlayedTicks == 0, "Beatmap #0 must be reset to pink with LastPlayed=0.");
+            Assert(after.Records[1].IsUnplayed && after.Records[1].LastPlayedTicks == 0, "Beatmap #1 (other player only) must be reset to pink.");
+            Assert(!after.Records[2].IsUnplayed && after.Records[2].LastPlayedTicks == t1, "Beatmap #2 (own local score) must stay orange.");
+            Assert(!after.Records[3].IsUnplayed && after.Records[3].LastPlayedTicks == t1, "Beatmap #3 (existing passing grade) must stay orange.");
+            Assert(after.Records[4].IsUnplayed && after.Records[4].LastPlayedTicks == 0, "Beatmap #4 (fail-only grade F) must be reset to pink.");
+            Assert(after.Records[5].IsUnplayed, "Beatmap #5 must remain pink.");
+
+            // 4. Idempotence & mutual consistency with FixUnplayedFromScoresInPlace
+            var secondReset = OsuDbService.ResetUnscoredPlayedInPlace(dbPath, scoresPath, backupsDir, 5, dryRun: false, skipOsuRunningCheck: true);
+            Assert(secondReset.BeatmapsReset == 0, "Second reset run must be idempotent.");
+
+            var fixAfterReset = OsuDbService.FixUnplayedFromScoresInPlace(dbPath, scoresPath, backupsDir, 5, dryRun: true, skipOsuRunningCheck: true);
+            Assert(fixAfterReset.UnplayedFixedCount == 0,
+                $"fix-unplayed after reset-unscored must not flip any reset map back to orange (got {fixAfterReset.UnplayedFixedCount}).");
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    private static void TestPlayerSelectionChoiceParser()
+    {
+        var indexed = new[] { "MainUser", "AltUser", "FriendUser" };
+        var defaults = new[] { "MainUser" };
+        var all = new[] { "MainUser", "AltUser", "FriendUser", "HiddenUser" };
+
+        // Empty input uses default
+        var (c1, s1) = OsuBeatmapSync.Program.ParsePlayerSelectionChoice("", indexed, defaults, all);
+        Assert(!c1 && s1 is not null && s1.SequenceEqual(new[] { "MainUser" }), "Empty input should select default player.");
+
+        // Multiple indices (1,2)
+        var (c2, s2) = OsuBeatmapSync.Program.ParsePlayerSelectionChoice("1, 2", indexed, defaults, all);
+        Assert(!c2 && s2 is not null && s2.SequenceEqual(new[] { "MainUser", "AltUser" }), "'1, 2' should select MainUser and AltUser.");
+
+        // Mix of index and explicit name (deduplicated)
+        var (c3, s3) = OsuBeatmapSync.Program.ParsePlayerSelectionChoice("1, HiddenUser, mainuser", indexed, defaults, all);
+        Assert(!c3 && s3 is not null && s3.SequenceEqual(new[] { "MainUser", "HiddenUser" }), "Mixed index + name should deduplicate cleanly.");
+
+        // 'all' includes all known players (including non-indexed ones)
+        var (c4, s4) = OsuBeatmapSync.Program.ParsePlayerSelectionChoice("all", indexed, defaults, all);
+        Assert(!c4 && s4 is not null && s4.Count == 4, "'all' should select all known players.");
+
+        // Cancel inputs
+        var (c5, _) = OsuBeatmapSync.Program.ParsePlayerSelectionChoice("0", indexed, defaults, all);
+        Assert(c5, "'0' must cancel.");
+        var (c6, _) = OsuBeatmapSync.Program.ParsePlayerSelectionChoice("cancel", indexed, defaults, all);
+        Assert(c6, "'cancel' must cancel.");
+
+        // Out-of-range numeric index must return invalid (not cancelled, null list) so caller re-prompts
+        var (c7, s7) = OsuBeatmapSync.Program.ParsePlayerSelectionChoice("99", indexed, defaults, all);
+        Assert(!c7 && s7 is null, "Out-of-range number '99' must be rejected as invalid.");
+    }
+
     private static void WriteZipEntry(ZipArchive za, string name, byte[] data)
     {
         var entry = za.CreateEntry(name, CompressionLevel.NoCompression);
@@ -857,7 +1233,89 @@ internal static class Program
         string FolderName,
         string OsuFileName,
         byte RankedStatus = 4,
-        byte Mode = 0);
+        byte Mode = 0,
+        bool IsUnplayed = false,
+        long LastPlayedTicks = 0,
+        byte GradeStd = 9,
+        byte GradeTaiko = 9,
+        byte GradeCtb = 9,
+        byte GradeMania = 9);
+
+    private readonly record struct SyntheticScore(
+        byte Mode,
+        int ScoreVersion,
+        string BeatmapMd5,
+        string PlayerName,
+        ushort Count300,
+        ushort Count100,
+        ushort Count50,
+        ushort CountGeki,
+        ushort CountKatu,
+        ushort CountMiss,
+        int Mods,
+        long TimestampTicks);
+
+    private static void WriteSyntheticScoresDb(
+        string path,
+        int dbVersion,
+        (string BeatmapMd5, SyntheticScore[] Scores)[] beatmaps,
+        bool useScoreVersionForOnlineId = false,
+        int extraTrailingBytes = 0)
+    {
+        using var fs = File.Create(path);
+        using var bw = new BinaryWriter(fs, Encoding.UTF8);
+
+        bw.Write(dbVersion);
+        bw.Write(beatmaps.Length);
+
+        foreach (var (md5, scores) in beatmaps)
+        {
+            WriteOsuString(bw, md5);
+            bw.Write(scores.Length);
+
+            foreach (var s in scores)
+            {
+                bw.Write(s.Mode);
+                bw.Write(s.ScoreVersion);
+                WriteOsuString(bw, s.BeatmapMd5);
+                WriteOsuString(bw, s.PlayerName);
+                WriteOsuString(bw, "replay_md5");
+                bw.Write(s.Count300);
+                bw.Write(s.Count100);
+                bw.Write(s.Count50);
+                bw.Write(s.CountGeki);
+                bw.Write(s.CountKatu);
+                bw.Write(s.CountMiss);
+                bw.Write(1000000); // TotalScore
+                bw.Write((ushort)500); // MaxCombo
+                bw.Write(s.CountMiss == 0); // PerfectCombo
+                bw.Write(s.Mods);
+                WriteOsuString(bw, ""); // LifeBarGraph
+                bw.Write(s.TimestampTicks);
+                bw.Write(-1); // ReplayLength (-1 in scores.db)
+
+                int effectiveVersion = useScoreVersionForOnlineId ? s.ScoreVersion : dbVersion;
+                if (effectiveVersion >= 20140721)
+                {
+                    bw.Write(1234567890L);
+                }
+                else if (effectiveVersion >= 20121008)
+                {
+                    bw.Write(123456);
+                }
+
+                if ((s.Mods & ScoresDbService.ModTargetPractice) != 0)
+                {
+                    bw.Write(12.34d);
+                }
+            }
+        }
+
+        for (int i = 0; i < extraTrailingBytes; i++)
+        {
+            bw.Write((byte)0xAA);
+        }
+    }
 
     private static void WriteSyntheticOsuDb(string path, int version, SyntheticBeatmap[] beatmaps, int extraTrailingBytes = 0)
     {
@@ -919,7 +1377,7 @@ internal static class Program
                 ebw.Write(b.DiffId);
                 ebw.Write(b.SetId);
                 ebw.Write(0); // threadId
-                ebw.Write((byte)9); ebw.Write((byte)9); ebw.Write((byte)9); ebw.Write((byte)9);
+                ebw.Write(b.GradeStd); ebw.Write(b.GradeTaiko); ebw.Write(b.GradeCtb); ebw.Write(b.GradeMania);
                 ebw.Write((short)0);
                 ebw.Write(0.7f);
                 ebw.Write(b.Mode);
@@ -927,8 +1385,8 @@ internal static class Program
                 WriteOsuString(ebw, "");
                 ebw.Write((short)0);
                 WriteOsuString(ebw, "");
-                ebw.Write(false);
-                ebw.Write(0L);
+                ebw.Write(b.IsUnplayed);
+                ebw.Write(b.LastPlayedTicks);
                 ebw.Write(false);
                 WriteOsuString(ebw, b.FolderName);
                 ebw.Write(0L);

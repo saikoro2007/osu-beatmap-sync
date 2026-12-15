@@ -203,6 +203,22 @@ public sealed class AppConfig
             : Path.Combine(OsuDirectory, "osu!.db");
     }
 
+    public string ResolveScoresDbPath()
+    {
+        if (!string.IsNullOrWhiteSpace(OsuDbPath))
+        {
+            var dir = Path.GetDirectoryName(OsuDbPath);
+            if (!string.IsNullOrWhiteSpace(dir))
+            {
+                return Path.Combine(dir, "scores.db");
+            }
+        }
+
+        return string.IsNullOrWhiteSpace(OsuDirectory)
+            ? ""
+            : Path.Combine(OsuDirectory, "scores.db");
+    }
+
     public string ResolveSongsDirectory()
     {
         if (!string.IsNullOrWhiteSpace(SongsDirectory))

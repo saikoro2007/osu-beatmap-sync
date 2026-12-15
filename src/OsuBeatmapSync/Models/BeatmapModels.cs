@@ -248,9 +248,58 @@ public sealed class DbBeatmapRecord
     public byte Mode { get; init; }
     public long LastModTicksOffset { get; init; }
     public long LastModTicks { get; init; }
+    public long GradesOffset { get; init; }
+    public byte GradeStd { get; init; } = 9;
+    public byte GradeTaiko { get; init; } = 9;
+    public byte GradeCtb { get; init; } = 9;
+    public byte GradeMania { get; init; } = 9;
+    public long IsUnplayedOffset { get; init; }
+    public bool IsUnplayed { get; init; }
+    public long LastPlayedOffset { get; init; }
+    public long LastPlayedTicks { get; init; }
     public string FolderName { get; init; } = "";
     public string OsuFileName { get; init; } = "";
     public int ResolvedSetId { get; set; } = -1;
+
+    public byte GetGradeForMode(int mode) => mode switch
+    {
+        0 => GradeStd,
+        1 => GradeTaiko,
+        2 => GradeCtb,
+        3 => GradeMania,
+        _ => 9
+    };
+
+    public bool HasAnyPassingGrade() =>
+        GradeStd <= 7 || GradeTaiko <= 7 || GradeCtb <= 7 || GradeMania <= 7;
+}
+
+public sealed class UnplayedFixResult
+{
+    public int TotalDbRecords { get; init; }
+    public int TotalScoresScanned { get; init; }
+    public int MatchedPlayerScores { get; init; }
+    public int SkippedOtherPlayerScores { get; init; }
+    public int MatchedBeatmapHashes { get; init; }
+    public int BeatmapsUpdated { get; init; }
+    public int UnplayedFixedCount { get; init; }
+    public int UnplayedFixedFromScoresDbCount { get; init; }
+    public int UnplayedFixedFromExistingGradeCount { get; init; }
+    public int LastPlayedUpdatedCount { get; init; }
+    public int GradesRestoredCount { get; init; }
+    public string? BackupPath { get; init; }
+    public IReadOnlyList<string> TargetPlayerNames { get; init; } = Array.Empty<string>();
+}
+
+public sealed class ResetUnscoredResult
+{
+    public int TotalDbRecords { get; init; }
+    public int TotalPlayedRecords { get; init; }
+    public int MatchedPlayerScores { get; init; }
+    public int BeatmapsReset { get; init; }
+    public int LastPlayedClearedCount { get; init; }
+    public string? BackupPath { get; init; }
+    public IReadOnlyList<string> TargetPlayerNames { get; init; } = Array.Empty<string>();
 }
 
 public sealed class OsuDbScanResult

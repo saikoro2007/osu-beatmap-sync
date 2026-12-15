@@ -2,7 +2,7 @@
 
 [English Documentation (README.md)](README.md)
 
-**osu!stable** 向けのスタンドアロン CLI ツールです。以下の3つの機能を提供します。
+**osu!stable** 向けのスタンドアロン CLI ツールです。以下の4つの機能を提供します。
 
 1. **未所持の Ranked / Approved / Loved 譜面の自動ダウンロード ＆ MD5 検証・自動修復**
    - 選択したゲームモード（`osu!standard` / `osu!taiko` / `osu!catch` / `osu!mania`）の未所持譜面を検出し、ミラーサーバーから一括ダウンロード＆公式 MD5 ハッシュ検証を行って `Songs` フォルダに配置します。
@@ -11,6 +11,9 @@
    - 既存フォルダ内にある **自作の練習用 `.osu` 差分・レート変更音声（例: `osu! trainer`）・サーバ側で削除された旧難易度** は削除せず、自動的に新しい `.osz` へマージして保護します（念のため `backups/preserved_osu/` にもコピーを保存）。
 3. **ゲーム内の「Date Added（追加日時順）」を公式の Ranked 日時順に 100% 一致させる整列**
    - `osu!.db` のタイムスタンプを安全に書き換え（書き換え前に自動バックアップを作成）、ゲーム内の並び順を公式の Ranked 順に整列します。
+4. **プレイ済み／未プレイ（オレンジ／ピンク）表示とランク表示の一括修復・リセット**
+   - `scores.db` 内の自分のローカルスコアおよび `osu!.db` に記録済みのランクと全譜面を照合し、プレイ済みなのにピンク表示になっている譜面をオレンジ表示・最終プレイ日時・ランク表示ごと一括修復します（`fix-unplayed`）。
+   - 逆に、スコアもランクも残っていないのにオレンジ表示になっている譜面を未プレイ（ピンク）へ戻すリセット機能も備えています（`reset-unscored`）。
 
 ---
 
@@ -23,7 +26,7 @@
 - **安全な `osu!.db` 書き換え**:
   - 書き換え前に `osu!.db` の末尾までのバイナリ整合性を検証し、非対応フォーマットを検知した場合は1バイトも書き換えずに停止します。
   - 書き換え前に必ず `backups/` フォルダへ自動バックアップを作成します。
-  - アプリ内メニューの `[6] Restore osu!.db from backup` からいつでも復元できます。
+  - アプリ内メニューの `[8] Restore osu!.db from backup` からいつでも復元できます。
   - Unsubmitted / Graveyard / Pending や対象外モードの譜面には一切手を加えません。
 
 ---
@@ -79,28 +82,49 @@ Ranked 日時や公式 MD5 ハッシュの取得に osu! 公式 API v2 を使用
 3. **osu! を起動して「Play（Song Select）」画面に入り**、更新版 `.osz` を展開・登録させます。
 4. 展開が終わったら **osu! を終了** し、**`[1] Align beatmap order`** を実行すると Ranked 順が維持されます。
 
+### ケース 4：プレイ済み・スコア／ランクありなのにピンク（未プレイ）表示になってしまった譜面を一括修復したい時
+（譜面の更新やフォルダの手動編集・再読み込み等でプレイ済み表示やランク表示が消えた場合など）
+
+1. **osu! を終了します**。
+2. `OsuBeatmapSync.exe` を起動し、**`[4] プレイ済み譜面の未プレイ(ピンク)表示・ランクを修復する`** を選択します（CLI の場合は `OsuBeatmapSync fix-unplayed`）。
+   - `osu!.db` 内の全譜面（Unranked・自作差分含む）について、`scores.db` の自分のローカルスコア **および** `osu!.db` にすでに読み込まれているクリアランク（`SSH`〜`D`）の両方を照合します。
+   - `scores.db` に現在のプレイヤー以外の名前（名前変更前やカスタムサーバー用名義・他人のリプレイ等）が含まれる場合は、対話メニュー上で候補一覧を表示して対象を選択できます（Enter で現在のプレイヤーのみ / 例: `1,2` で複数選択 / CLI では `--player 旧名前,新名前` で指定可能）。
+   - 自動バックアップを作成したうえで、未プレイ（ピンク）→プレイ済み（オレンジ）表示・最終プレイ日時（`LastPlayed`）・最高ランクバッジ（`SSH`/`SS`/`SH`/`S`/`A`/`B`/`C`/`D`）を一括修復します。
+3. 完了したら osu! を起動します（**`F5` は押さないでください**）。そのままオレンジ表示とランク表示が復元されます。
+
+### ケース 5：スコア・ランクが残っていないのにオレンジ表示になっている譜面をピンク（未プレイ）に戻したい時
+（途中抜け・Failed 等で記録が残っていない譜面のオレンジ表示をリセットしたい場合など）
+
+1. **osu! を終了します**。
+2. `OsuBeatmapSync.exe` を起動し、**`[5] スコア・ランクがないオレンジ譜面を未プレイ(ピンク)に戻す`** を選択します（CLI の場合は `OsuBeatmapSync reset-unscored`）。
+   - オレンジ表示になっている譜面のうち、`scores.db` に自分のスコアが存在せず、かつ `osu!.db` にもクリアランク（`SSH`〜`D`）が記録されていない譜面だけを抽出し、確認後に自動バックアップを作成して未プレイ（ピンク、`LastPlayed = 0`）へ戻します。
+3. 完了したら osu! を起動します（**`F5` は押さないでください**）。
+
 ---
 
 ## コマンドライン実行（上級者向け）
 
 ```text
-OsuBeatmapSync                     対話式メニューを起動
-OsuBeatmapSync setup               設定ウィザードを実行
-OsuBeatmapSync align [options]     osu!.db の並び順を Ranked 日時順に整列
-OsuBeatmapSync sync [options]      未所持譜面のダウンロード・MD5検証・Songs配置
-OsuBeatmapSync update [options]    更新がある所持譜面を最新化（ローカル・練習用差分を自動保護）
-OsuBeatmapSync analyze [options]   所持数・未所持数・更新あり・順序ズレの確認のみ実行
-OsuBeatmapSync update-catalog      公式カタログ（data/catalog.jsonl）を更新
-OsuBeatmapSync restore             バックアップから osu!.db を復元
+OsuBeatmapSync                       対話式メニューを起動
+OsuBeatmapSync setup                 設定ウィザードを実行
+OsuBeatmapSync align [options]       osu!.db の並び順を Ranked 日時順に整列
+OsuBeatmapSync sync [options]        未所持譜面のダウンロード・MD5検証・Songs配置
+OsuBeatmapSync update [options]      更新がある所持譜面を最新化（ローカル・練習用差分を自動保護）
+OsuBeatmapSync fix-unplayed [opts]   scores.db・既存ランクからプレイ済み(オレンジ)表示・最終プレイ日時・ランクを修復
+OsuBeatmapSync reset-unscored [opts] スコア・ランク記録がないオレンジ譜面を未プレイ(ピンク)に戻す
+OsuBeatmapSync analyze [options]     所持数・未所持数・更新あり・順序ズレの確認のみ実行
+OsuBeatmapSync update-catalog        公式カタログ（data/catalog.jsonl）を更新
+OsuBeatmapSync restore               バックアップから osu!.db を復元
 ```
 
 **主なオプション**:
 - `--lang <auto|en|ja>`：表示言語を指定（既定：`auto`＝OS 言語から自動判定）
 - `--base-dir <path>`：`config.json`・`data/`・`backups/`・`downloads/`・`logs/` の基準フォルダを指定
-- `--dry-run`（`align` / `update`）：ファイルを変更・ダウンロードせずに予定件数だけ確認
+- `--dry-run`（`align` / `update` / `fix-unplayed` / `reset-unscored`）：ファイルを変更・ダウンロードせずに予定件数だけ確認
+- `--player <name,...>`（`fix-unplayed` / `reset-unscored`）：対象プレイヤー名を指定（カンマ区切り可・既定：`osu!.db` のログイン名）
 - `--no-disk-sync`（`align`）：`osu!.db` のみ更新し、ディスク上の `.osu` / フォルダの日時は変更しない
 - `--limit N`（`sync` / `update`）：1回の実行で処理する譜面セット数を最大 `N` 件に制限
-- `--yes` / `-y`（`sync` / `update`）：確認プロンプトをスキップ
+- `--yes` / `-y`（`sync` / `update` / `reset-unscored`）：確認プロンプトをスキップ
 - `--skip-catalog`（`align` / `sync` / `update` / `analyze`）：API への問い合わせをスキップし既存の `data/catalog.jsonl` を使用
 - `--full`（`update-catalog`）：カタログを最初から作り直す
 
